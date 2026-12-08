@@ -29,11 +29,15 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+# Any code or documentation derived from this source or its documentation,
+# including ports, translations, and reimplementations, whether produced by
+# humans or AI, MUST retain the above copyright notice and the license text.
+
 """Fallback imagecodecs codecs.
 
 This module provides alternative, pure Python and NumPy implementations of
 some functions of the `imagecodecs`_ package. The functions may raise
-`NotImplementedError`.
+``NotImplementedError``.
 
 .. _imagecodecs: https://github.com/cgohlke/imagecodecs
 
@@ -95,12 +99,29 @@ try:
         """Decompress LZMA.
 
         Parameters:
-            data: Compressed data.
-            out: Output buffer (currently unused).
+            data:
+                Compressed data.
+            out:
+                Size of decompressed data in bytes or buffer of that size.
+                Output is truncated to this size.
 
         """
-        del out  # unused
-        return lzma.decompress(data)
+        if out is None:
+            maxlen = -1
+        elif isinstance(out, (int, numpy.integer)):
+            maxlen = int(out)
+        else:
+            maxlen = memoryview(out).nbytes
+        if maxlen < 0:
+            return lzma.decompress(data)
+        if maxlen == 0:
+            return b''
+        decompressor = lzma.LZMADecompressor()
+        result = decompressor.decompress(data, maxlen)
+        if not decompressor.eof and len(result) < maxlen:
+            msg = 'compressed data ended before end-of-stream marker'
+            raise lzma.LZMAError(msg)
+        return result
 
 except ImportError:
     # Python was built without lzma
@@ -153,12 +174,29 @@ try:
         """Decompress Zlib DEFLATE.
 
         Parameters:
-            data: Compressed data.
-            out: Output buffer (currently unused).
+            data:
+                Compressed data.
+            out:
+                Size of decompressed data in bytes or buffer of that size.
+                Output is truncated to this size.
 
         """
-        del out  # unused
-        return zlib.decompress(data)
+        if out is None:
+            maxlen = -1
+        elif isinstance(out, (int, numpy.integer)):
+            maxlen = int(out)
+        else:
+            maxlen = memoryview(out).nbytes
+        if maxlen < 0:
+            return zlib.decompress(data)
+        if maxlen == 0:
+            return b''
+        decompressor = zlib.decompressobj()
+        result = decompressor.decompress(data, maxlen)
+        if not decompressor.eof and len(result) < maxlen:
+            msg = 'incomplete or truncated stream'
+            raise zlib.error(msg)
+        return result
 
 except ImportError:
     # Python was built without zlib
@@ -211,12 +249,29 @@ try:
         """Decompress ZSTD.
 
         Parameters:
-            data: Compressed data.
-            out: Output buffer (currently unused).
+            data:
+                Compressed data.
+            out:
+                Size of decompressed data in bytes or buffer of that size.
+                Output is truncated to this size.
 
         """
-        del out  # unused
-        return zstd.decompress(data)
+        if out is None:
+            maxlen = -1
+        elif isinstance(out, (int, numpy.integer)):
+            maxlen = int(out)
+        else:
+            maxlen = memoryview(out).nbytes
+        if maxlen < 0:
+            return zstd.decompress(data)
+        if maxlen == 0:
+            return b''
+        decompressor = zstd.ZstdDecompressor()
+        result = decompressor.decompress(data, maxlen)
+        if not decompressor.eof and len(result) < maxlen:
+            msg = 'compressed data ended before end of frame'
+            raise zstd.ZstdError(msg)
+        return result
 
 except ImportError:
     # Python was built without zstd
@@ -604,7 +659,8 @@ def float24_decode(
 
     Parameters:
         data: Bytes containing float24 values.
-        byteorder: Byte order, either '>' (big-endian) or '<' (little-endian).
+        byteorder: Byte order, either ``'>'`` (big-endian) or
+            ``'<'`` (little-endian).
         out: Output buffer (currently unused).
 
     Returns:
