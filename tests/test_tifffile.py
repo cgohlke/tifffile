@@ -29,9 +29,13 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+# Any code or documentation derived from this source or its documentation,
+# including ports, translations, and reimplementations, whether produced by
+# humans or AI, MUST retain the above copyright notice and the license text.
+
 """Unittests for the tifffile package.
 
-:Version: 2026.11.26
+:Version: 2026.12.12
 
 """
 
@@ -3738,6 +3742,53 @@ def test_issue_linearraw(samples: int) -> None:
         assert page.asarray().shape == (27, 23, samples)[: 2 + (samples > 1)]
 
 
+@pytest.mark.skipif(SKIP_CODECS, reason=REASON)
+@pytest.mark.parametrize('predictor', [False, True])
+def test_issue_deflate_last_strip_extra_rows(*, predictor: bool) -> None:
+    """Test read Deflate strips where last strip has more rows than image."""
+    # https://github.com/cgohlke/tifffile/issues/338
+    # data/issues/deflate-last-strip-extra-data.tiff
+    data = random_data(numpy.uint8, (48, 8))
+    with TempFileName(f'issue_deflate_extra_rows_{predictor}') as filename:
+        imwrite(
+            filename,
+            data,
+            compression='zlib',
+            rowsperstrip=16,
+            predictor=predictor,
+        )
+        with TiffFile(filename, mode='r+') as tif:
+            tif.pages.first.tags['ImageLength'].overwrite(40)
+        with TiffFile(filename) as tif:
+            page = tif.pages.first
+            assert page.shape == (40, 8)
+            assert len(page.dataoffsets) == 3
+            assert_array_equal(page.asarray(), data[:40])
+
+
+@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+def test_issue_ccittfax4() -> None:
+    """Test read CCITT_T6 compression."""
+    # https://github.com/cgohlke/imagecodecs/issues/167
+    filename = _file('CCITT/testfax4.tiff')
+    with TiffFile(filename) as tif:
+        assert tif.byteorder == '<'
+        assert len(tif.pages) == 1
+        page = tif.pages.first
+        assert page.compression == COMPRESSION.CCITT_T6
+        assert page.photometric == PHOTOMETRIC.MINISWHITE
+        assert page.imagewidth == 2453
+        assert page.imagelength == 3369
+        assert page.bitspersample == 1
+        assert page.samplesperpixel == 1
+        assert page.rowsperstrip == 3369
+        image = page.asarray()
+        assert image.shape == (3369, 2453)
+        assert image.dtype == numpy.bool_
+        assert image.sum(dtype=numpy.uint32) == 859786
+        assert__str__(tif)
+
+
 class TestExceptions:
     """Test various Exceptions and Warnings."""
 
@@ -6499,6 +6550,20 @@ def test_func_imagej_description() -> None:
     assert imagej_description((196, 171, 3)) == expected
     assert imagej_description((196, 171, 3), axes='YXS') == expected
 
+    description = imagej_description(
+        (196, 171),
+        spacing=float('inf'),
+        finterval=float('nan'),
+        xorigin=float('-inf'),
+    )
+    assert description.endswith(
+        'spacing=Infinity\nfinterval=NaN\nxorigin=-Infinity\n'
+    )
+    meta = imagej_description_metadata(description)
+    assert meta['spacing'] == float('inf')
+    assert math.isnan(meta['finterval'])
+    assert meta['xorigin'] == float('-inf')
+
     # test escaping of values
     assert imagej_description((196, 171, 3), unit='\xb5m\\\n').endswith(
         'unit=\\u00B5m\\u005C\\u000A\n'
@@ -6540,12 +6605,15 @@ def test_func_imagej_description_metadata() -> None:
 
     meta = imagej_description_metadata(
         'ImageJ=1.54f\nunit=\\u00B5m\ninfo=a\\\\b\\tc\\uD83D\\uDE00\n'
-        'name=1_2\nlabel=nan\nmin=-Infinity\nmax=1.5E3\n'
+        'name=1_2\nlabel=nan\nposinf=inf\nneginf=-inf\n'
+        'min=-Infinity\nmax=1.5E3\n'
     )
     assert meta['unit'] == '\xb5m'
     assert meta['info'] == 'a\\b\tc\U0001f600'
     assert meta['name'] == '1_2'
-    assert meta['label'] == 'nan'
+    assert math.isnan(meta['label'])
+    assert meta['posinf'] == float('inf')
+    assert meta['neginf'] == float('-inf')
     assert meta['min'] == float('-inf')
     assert meta['max'] == 1500.0
 
@@ -7410,12 +7478,13 @@ def test_func_bitorder_decode() -> None:
     assert bitorder_decode(b'\x01\x00\x9a\x02') == b'\x80\x00Y@'
 
     # numpy array
-    data = numpy.array([1, 666], dtype=numpy.uint16)
-    reverse = numpy.array([128, 16473], dtype=numpy.uint16)
+    data16 = numpy.array([1, 666], dtype=numpy.uint16)
+    reverse16 = numpy.array([128, 16473], dtype=numpy.uint16)
     # return new array
-    assert array_equal(bitorder_decode(data), reverse)
+    assert array_equal(bitorder_decode(data16), reverse16)
+
     # array view not supported
-    data = numpy.array(
+    data32 = numpy.array(
         [
             [1, 666, 1431655765, 62],
             [2, 667, 2863311530, 32],
@@ -7423,7 +7492,7 @@ def test_func_bitorder_decode() -> None:
         ],
         dtype=numpy.uint32,
     )
-    reverse = numpy.array(
+    reverse32 = numpy.array(
         [
             [1, 666, 1431655765, 62],
             [2, 16601, 1431655765, 32],
@@ -7435,7 +7504,7 @@ def test_func_bitorder_decode() -> None:
     #     with pytest.raises(NotImplementedError):
     #         bitorder_decode(data[1:, 1:3])
     # else:
-    assert array_equal(bitorder_decode(data[1:, 1:3]), reverse[1:, 1:3])
+    assert array_equal(bitorder_decode(data32[1:, 1:3]), reverse32[1:, 1:3])
 
 
 @pytest.mark.parametrize(
@@ -7541,6 +7610,32 @@ def test_func_zstd_codecs(length: int) -> None:
     else:
         empty = b''
         assert zstd_decode(zstd_encode(empty)) == empty
+
+
+@pytest.mark.parametrize('codec', ['lzma', 'zlib', 'zstd'])
+def test_func_decode_max_length(codec: str) -> None:
+    """Test fallback decoders limit output size to out."""
+    if codec == 'zstd':
+        _ = pytest.importorskip('compression.zstd')
+    from tifffile import _imagecodecs
+
+    encode = getattr(_imagecodecs, f'{codec}_encode')
+    decode = getattr(_imagecodecs, f'{codec}_decode')
+
+    data = bytes(1000000)
+    encoded = encode(data)
+    assert len(encoded) < 10000
+    assert decode(encoded) == data
+    assert decode(encoded, out=len(data)) == data
+    assert decode(encoded, out=len(data) + 10) == data
+    assert decode(encoded, out=100) == data[:100]
+    assert decode(encoded, out=numpy.int64(100)) == data[:100]
+    assert decode(encoded, out=0) == b''
+    assert decode(encoded, out=bytearray(100)) == data[:100]
+    assert decode(encoded, out=numpy.zeros(50, numpy.uint16)) == data[:100]
+    # truncated input still raises
+    with pytest.raises(Exception):  # noqa: B017
+        decode(encoded[: len(encoded) // 2], out=len(data))
 
 
 PACKBITS_DATA = [
