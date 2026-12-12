@@ -29,6 +29,10 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+# Any code or documentation derived from this source or its documentation,
+# including ports, translations, and reimplementations, whether produced by
+# humans or AI, MUST retain the above copyright notice and the license text.
+
 """Zarr 3 TIFF codec, TIFF and file sequence stores."""
 
 from __future__ import annotations
@@ -369,9 +373,9 @@ class ZarrStore(Store):
             Value to use for missing chunks of Zarr store.
             The default is 0.
         chunkmode:
-            Specifies how to chunk data.
+            Strategy for chunking data.
         read_only:
-            Passed to :py:class:`zarr.abc.store.Store`.
+            Passed to ``zarr.abc.store.Store``.
 
     References:
         1. https://zarr.readthedocs.io/en/stable/api/zarr/abc/store/
@@ -618,33 +622,36 @@ class ZarrTiffStore(ZarrStore):
             The default is 0.
         fillvalue:
             Value of missing chunks and empty or truncated segments.
-            The default is :py:attr:`TiffPage.fillvalue` of the keyframe.
+            The default is :py:attr:`tifffile.TiffPage.fillvalue`
+            of the keyframe.
         dimension_names:
             Names of dimensions in image array.
             Overrides dimension names derived from series axes.
         zattrs:
-            Additional attributes to store in `attributes` of `zarr.json`.
+            Additional attributes to store in ``attributes`` of ``zarr.json``.
         multiscales:
             Create a multiscales-compatible Zarr group store.
             By default, create a Zarr array store for pages and non-pyramidal
             series.
-            If *True*, encode coordinate metadata (pixel sizes, units, offsets)
-            using the NGFF 0.5 multiscales structure.
+            If ``True``, encode coordinate metadata (pixel sizes, units,
+            offsets) using the NGFF 0.5 multiscales structure.
         lock:
             Reentrant lock to synchronize seeks and reads from file.
             By default, the lock of the parent's file handle is used.
         maxworkers:
-            If `chunkmode=0`, asynchronously run chunk decode function
+            If ``chunkmode=0``, asynchronously run chunk decode function
             in separate thread if greater than 1.
-            If `chunkmode=2`, maximum number of threads to concurrently decode
+            If ``chunkmode=2``, maximum number of threads to concurrently
+            decode
             strips or tiles.
-            If *None* or *0*, use up to :py:attr:`_TIFF.MAXWORKERS` or
-            asyncio assigned threads.
+            If ``None`` or ``0``, use up to
+            :py:attr:`tifffile._TIFF.MAXWORKERS` or asyncio assigned threads.
         buffersize:
             Approximate number of bytes to read from file in one pass
-            if `chunkmode=2`. The default is :py:attr:`_TIFF.BUFFERSIZE`.
+            if ``chunkmode=2``.
+            The default is :py:attr:`tifffile._TIFF.BUFFERSIZE`.
         read_only:
-            Passed to :py:class:`zarr.abc.store.Store`.
+            Passed to ``zarr.abc.store.Store``.
         _openfiles:
             Internal API.
 
@@ -943,17 +950,18 @@ class ZarrTiffStore(ZarrStore):
             groupname:
                 Zarr group name.
             templatename:
-                Version 1 URL template name. The default is 'u'.
+                Version 1 URL template name. The default is ``'u'``.
             compressors:
-                Mapping of :py:class:`COMPRESSION` codes to Numcodecs codec
-                names (zarr format 2) or imagecodecs.zarr codec names
-                (zarr format 3).
+                Mapping of :py:class:`tifffile.COMPRESSION` codes to
+                ``numcodecs`` codec names (zarr format 2)
+                or ``imagecodecs.zarr`` codec names (zarr format 3).
             zarr_format:
                 Version of Zarr array format to write.
-                The default is 2. If 3, write Zarr version 3 format using
-                :py:mod:`imagecodecs.zarr` native codec specifications.
-                Chunk keys use 'c/' prefix with '/' separator and
-                :py:meth:`imagecodecs.zarr.register_codecs` must be called
+                The default is 2.
+                If 3, write Zarr version 3 format using
+                ``imagecodecs.zarr`` native codec specifications.
+                Chunk keys use ``'c/'`` prefix with ``'/'`` separator and
+                ``imagecodecs.zarr.register_codecs`` must be called
                 before reading the resulting store.
             version:
                 Version of fsspec file to write. The default is 0.
@@ -964,9 +972,9 @@ class ZarrTiffStore(ZarrStore):
             _index:
                 Index of file in sequence (experimental).
             _append:
-                If *True*, only write index keys and values (experimental).
+                Only write index keys and values (experimental).
             _close:
-                If *True*, no more appends (experimental).
+                No more appends (experimental).
 
         Raises:
             ValueError:
@@ -978,7 +986,8 @@ class ZarrTiffStore(ZarrStore):
                 - filters, such as bitorder reversal, packed integers
                 - dtypes, such as float24, complex integers
                 - JPEGTables in multi-page series
-                - incomplete chunks, such as `imagelength % rowsperstrip != 0`
+                - incomplete chunks, such as
+                  ``imagelength % rowsperstrip != 0``
 
                 Files containing incomplete tiles may fail at runtime.
 
@@ -1034,12 +1043,15 @@ class ZarrTiffStore(ZarrStore):
             ):
                 compressors[keyframe.compression] = 'imagecodecs_eer'
             if keyframe.compression not in compressors:
-                raise ValueError(f'{keyframe.compression!r} is' + errormsg)
+                msg = f'{keyframe.compression!r} is' + errormsg
+                raise ValueError(msg)
             if keyframe.fillorder != 1:
-                raise ValueError(f'{keyframe.fillorder!r} is' + errormsg)
+                msg = f'{keyframe.fillorder!r} is' + errormsg
+                raise ValueError(msg)
             if keyframe.sampleformat not in {1, 2, 3, 6}:
                 # TODO: support float24 and cint via filters?
-                raise ValueError(f'{keyframe.sampleformat!r} is' + errormsg)
+                msg = f'{keyframe.sampleformat!r} is' + errormsg
+                raise ValueError(msg)
             if (
                 keyframe.bitspersample
                 not in {
@@ -1058,21 +1070,21 @@ class ZarrTiffStore(ZarrStore):
                 }
                 and compressors[keyframe.compression] != 'imagecodecs_eer'
             ):
-                raise ValueError(
-                    f'BitsPerSample {keyframe.bitspersample} is' + errormsg
-                )
+                msg = f'BitsPerSample {keyframe.bitspersample} is' + errormsg
+                raise ValueError(msg)
             if (
                 not self._chunkmode
                 and not keyframe.is_tiled
                 and keyframe.imagelength % keyframe.rowsperstrip
             ):
-                raise ValueError('incomplete chunks are' + errormsg)
+                msg = 'incomplete chunks are' + errormsg
+                raise ValueError(msg)
             if self._chunkmode and not keyframe.is_final:
-                raise ValueError(f'{self._chunkmode!r} is' + errormsg)
+                msg = f'{self._chunkmode!r} is' + errormsg
+                raise ValueError(msg)
             if keyframe.jpegtables is not None and len(series) > 1:
-                raise ValueError(
-                    'JPEGTables in multi-page files are' + errormsg
-                )
+                msg = 'JPEGTables in multi-page files are' + errormsg
+                raise ValueError(msg)
 
         if url is None:
             url = ''
@@ -1516,25 +1528,26 @@ class ZarrFileSequenceStore(ZarrStore):
             Axes to be tiled. Map stacked sequence axis to chunk axis.
         dimension_names:
             Names of dimensions in image array.
-            If *None* and all chunk axes are tiled, derive from
+            If ``None`` and all chunk axes are tiled, derive from
             ``filesequence.dims``. Otherwise not set in the store.
         zattrs:
-            Additional attributes to store in `attributes` of `zarr.json`.
+            Additional attributes to store in ``attributes`` of ``zarr.json``.
         ioworkers:
-            If not 1, asynchronously run `imread` function in separate thread.
-            If enabled, internal threading for the `imread` function
+            If not 1, asynchronously run :py:func:`imread` function in
+            separate thread.
+            If enabled, internal threading for the ``imread`` function
             should be disabled.
         read_only:
             Must be ``True``. Writing is not supported.
         imreadargs:
-            Arguments passed to :py:attr:`FileSequence.imread`.
+            Arguments passed to :py:attr:`tifffile.FileSequence.imread`.
         **kwargs:
-            Arguments passed to :py:attr:`FileSequence.imread` in addition
-            to `imreadargs`.
+            Arguments passed to :py:attr:`tifffile.FileSequence.imread`
+            in addition to ``imreadargs`` (deprecated).
 
     Notes:
-        If `chunkshape` or `chunkdtype` are *None* (default), their values
-        are determined by reading the first file with
+        If ``chunkshape`` or ``chunkdtype`` are ``None`` (default),
+        their values are determined by reading the first file with
         ``FileSequence.imread(filesequence[0], **imreadargs)``.
 
     """
@@ -1772,21 +1785,21 @@ class ZarrFileSequenceStore(ZarrStore):
             url:
                 Remote location of TIFF file(s) without file name(s).
             quote:
-                Quote file names, that is, replace ' ' with '%20'.
+                Quote file names, that is, replace ``' '`` with ``'%20'``.
                 The default is True.
             groupname:
                 Zarr group name.
             templatename:
-                Version 1 URL template name. The default is 'u'.
+                Version 1 URL template name. The default is ``'u'``.
             codec_id:
                 Name of Numcodecs (zarr format 2) or imagecodecs.zarr
                 (zarr format 3) codec to decode files or chunks.
             zarr_format:
                 Version of Zarr array format to write.
                 The default is 2. If 3, write Zarr version 3 format using
-                :py:mod:`imagecodecs.zarr` native codec specifications.
-                Chunk keys use 'c/' prefix with '/' separator and
-                :py:meth:`imagecodecs.zarr.register_codecs` must be called
+                ``imagecodecs.zarr`` native codec specifications.
+                Chunk keys use ``'c/'`` prefix with ``'/'`` separator and
+                ``imagecodecs.zarr.register_codecs`` must be called
                 before reading the resulting store.
             version:
                 Version of fsspec file to write. The default is 0.
@@ -2025,14 +2038,11 @@ def zarr_selection(
         close:
             Close store before returning.
         out:
-            Specifies how image array is returned.
-            By default, create a new array.
-            If a *numpy.ndarray*, a writable array to which the images
-            are copied.
-            If *'memmap'*, create a memory-mapped array in a temporary
-            file.
-            If a *string* or *open file*, the file used to create a
-            memory-mapped array.
+            Destination for image data.
+            By default, create a new NumPy array.
+            To write into an existing array, pass a writable, initialized
+            NumPy array of compatible shape and dtype.
+            Other options are described in :py:func:`tifffile.create_output`.
 
     """
     zarray: zarr.Array[Any]
