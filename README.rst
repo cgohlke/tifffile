@@ -37,7 +37,7 @@ many proprietary metadata formats.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.11.26
+:Version: 2026.12.12
 :DOI: `10.5281/zenodo.6795860 <https://doi.org/10.5281/zenodo.6795860>`_
 
 Quickstart
@@ -70,15 +70,15 @@ Requirements
 This revision was tested with the following requirements and dependencies
 (other versions may work):
 
-- `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.10, 3.15.2 64-bit
+- `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.11, 3.15.3 64-bit
 - `Numpy <https://pypi.org/project/numpy>`_ 2.5.5
 - `Imagecodecs <https://pypi.org/project/imagecodecs/>`_ 2026.11.11
   (required for encoding or decoding LZW, JPEG, etc. compressed segments)
-- `Xarray <https://pypi.org/project/xarray>`_ 2026.9.0
+- `Xarray <https://pypi.org/project/xarray>`_ 2026.12.0
   (required only for reading xarray DataArrays)
 - `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.2
   (required for plotting)
-- `Lxml <https://pypi.org/project/lxml/>`_ 6.1.3
+- `Lxml <https://pypi.org/project/lxml/>`_ 6.2.1
   (required only for validating and printing XML)
 - `Zarr <https://pypi.org/project/zarr/>`_ 3.4.2
   (required only for using Zarr stores)
@@ -87,6 +87,13 @@ This revision was tested with the following requirements and dependencies
 
 Revisions
 ---------
+
+2026.12.12
+
+- Fix reading compressed strips where last strip has extra rows (#338).
+- Limit output size of fallback zlib, lzma, and zstd decoders (security).
+- Write Java-compatible ImageJ non-finite values and read Python spellings.
+- Improve docstrings.
 
 2026.11.26
 
