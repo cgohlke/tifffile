@@ -29,6 +29,10 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+# Any code or documentation derived from this source or its documentation,
+# including ports, translations, and reimplementations, whether produced by
+# humans or AI, MUST retain the above copyright notice and the license text.
+
 r"""Read and write TIFF files.
 
 Tifffile is a comprehensive Python library to
@@ -64,7 +68,7 @@ many proprietary metadata formats.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.11.26
+:Version: 2026.12.12
 :DOI: `10.5281/zenodo.6795860 <https://doi.org/10.5281/zenodo.6795860>`_
 
 Quickstart
@@ -97,15 +101,15 @@ Requirements
 This revision was tested with the following requirements and dependencies
 (other versions may work):
 
-- `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.10, 3.15.2 64-bit
+- `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.11, 3.15.3 64-bit
 - `Numpy <https://pypi.org/project/numpy>`_ 2.5.5
 - `Imagecodecs <https://pypi.org/project/imagecodecs/>`_ 2026.11.11
   (required for encoding or decoding LZW, JPEG, etc. compressed segments)
-- `Xarray <https://pypi.org/project/xarray>`_ 2026.9.0
+- `Xarray <https://pypi.org/project/xarray>`_ 2026.12.0
   (required only for reading xarray DataArrays)
 - `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.2
   (required for plotting)
-- `Lxml <https://pypi.org/project/lxml/>`_ 6.1.3
+- `Lxml <https://pypi.org/project/lxml/>`_ 6.2.1
   (required only for validating and printing XML)
 - `Zarr <https://pypi.org/project/zarr/>`_ 3.4.2
   (required only for using Zarr stores)
@@ -114,6 +118,13 @@ This revision was tested with the following requirements and dependencies
 
 Revisions
 ---------
+
+2026.12.12
+
+- Fix reading compressed strips where last strip has extra rows (#338).
+- Limit output size of fallback zlib, lzma, and zstd decoders (security).
+- Write Java-compatible ImageJ non-finite values and read Python spellings.
+- Improve docstrings.
 
 2026.11.26
 
@@ -786,7 +797,7 @@ Inspect the TIFF file from the command line::
 
 from __future__ import annotations
 
-__version__ = '2026.11.26'
+__version__ = '2026.12.12'
 
 __all__ = [
     'CHUNKMODE',
@@ -804,12 +815,16 @@ __all__ = [
     'SAMPLEFORMAT',
     'TIFF',
     '_TIFF',  # private
+    'ByteOrder',
+    'DecodeResult',
     'FileCache',
     'FileHandle',
     'FileSequence',
     'OmeXml',
     'OmeXmlError',
+    'OutputType',
     'StoredShape',
+    'TagTuple',
     'TiffFile',
     'TiffFileError',
     'TiffFormat',
@@ -1116,14 +1131,15 @@ def imread(
     _useframes: bool | None = None,
     **kwargs: Any,
 ) -> NDArray[Any] | ZarrTiffStore | ZarrFileSequenceStore | DataArray:
-    """Return image from TIFF file(s) as NumPy array or Zarr store.
+    """Return image from TIFF file(s) as array or Zarr store.
 
-    The first image series in the file(s) is returned by default.
+    By default, return the first image series in the file(s).
 
     Parameters:
         files:
             File name, seekable binary stream, glob pattern, or sequence of
-            file names. May be ``None`` if ``container`` is specified.
+            file names.
+            May be ``None`` if ``container`` is specified.
         selection:
             Subset of image to be extracted.
             If not ``None``, a Zarr array is created internally, indexed with
@@ -1136,7 +1152,7 @@ def imread(
             then index it.
         return_as:
             Return type of image data.
-            If ``'xarray'``, return as :py:class:`xarray.DataArray`.
+            If ``'xarray'``, return as xarray DataArray.
             Cannot be combined with ``selection``.
             Not supported for file sequences.
             If ``'zarr'``, return as Zarr store.
@@ -1145,7 +1161,7 @@ def imread(
             returned.
             If ``'numpy'`` or ``None`` (default), return as NumPy array.
         aszarr:
-            Deprecated: use ``return_as='zarr'``.
+            Deprecated. Use ``return_as='zarr'``.
         mode, name, offset, size, superres, omexml, _multifile, _useframes:
             Passed to :py:class:`TiffFile`.
         key, series, kind, level, squeeze, maxworkers, buffersize:
@@ -1170,11 +1186,11 @@ def imread(
             Passed to :py:meth:`FileSequence.asarray`.
         out:
             Passed to :py:meth:`TiffFile.asarray`,
-            :py:meth:`FileSequence.asarray`, or :py:func:`zarr_selection`.
+            :py:meth:`FileSequence.asarray`, or :py:func:`zarr.zarr_selection`.
         imreadargs:
-            Additional arguments passed to :py:attr:`FileSequence.imread`.
+            Passed to :py:attr:`FileSequence.imread`.
         **kwargs:
-            Additional arguments passed to :py:class:`TiffFile` or
+            Arguments passed to :py:class:`TiffFile` or
             :py:attr:`FileSequence.imread`.
 
     Returns:
@@ -1451,8 +1467,8 @@ def imwrite(
             in file.
 
     Returns:
-        If ``returnoffset`` is ``True`` and the image data in the file are
-        memory-mappable, a tuple of ``(offset, bytecount)``.
+        Tuple of (offset, bytecount) if ``returnoffset`` is ``True``
+        and the image data in the file are memory-mappable.
         Otherwise ``None``.
 
     Raises:
@@ -1555,13 +1571,15 @@ def memmap(
     and the image data region is memory-mapped read-write.
     Otherwise, the image data of a specified page or series in an existing
     file are memory-mapped.
-    Call ``flush`` to write any changes in the array back to the file.
+    Call ``numpy.memmap.flush`` to write any changes in the array
+    back to the file.
 
     Parameters:
         filename:
             Name of TIFF file to create or memory-map.
         shape:
-            Shape of array to create. Requires ``dtype``.
+            Shape of array to create.
+            Requires ``dtype``.
             If provided together with ``dtype``, a new TIFF file is written.
         dtype:
             Data type of array to create. Requires ``shape``.
@@ -1569,37 +1587,39 @@ def memmap(
             Index of page whose image data to memory-map.
             If provided, ``series``, ``kind``, and ``level`` are ignored.
         series:
-            Index of page series to memory-map (default is 0).
+            Index of page series to memory-map.
+            Defaults to ``0``.
             Ignored if ``page`` is set.
         kind:
             Series format kind, such as ``'ome'`` or ``'imagej'``.
-            By default, the format is auto-detected.
+            By default, auto-detect the format.
             Ignored if ``page`` is set.
         level:
-            Index of pyramid level to memory-map (default is 0).
+            Index of pyramid level to memory-map.
+            Defaults to ``0``.
             Ignored if ``page`` is set.
         squeeze:
             Remove length-1 dimensions from image array, except X and Y.
-            If ``None`` (default), squeeze except for ``'shaped'`` series.
+            If ``None`` (default), squeeze except for "shaped" series.
             If ``True``, always squeeze.
             If ``False``, do not squeeze.
             For single pages, ``None`` is treated as ``True``.
         mode:
             Memory-map file open mode for existing files.
-            The default is 'r+' (read-write). Use 'r' for read-only or
-            'c' for copy-on-write.
+            Defaults to ``'r+'`` (read-write).
+            Use ``'r'`` for read-only or ``'c'`` for copy-on-write.
             When creating a new file (``shape`` and ``dtype`` provided), this
             argument is ignored and the file is always opened read-write.
         **kwargs:
-            Additional arguments passed to :py:func:`imwrite` when creating
-            a new file, or to :py:class:`TiffFile` when reading an existing
-            file.
+            Arguments passed to :py:func:`imwrite` when creating a new file,
+            or to :py:class:`TiffFile` when reading an existing file.
 
     Returns:
         Image data in TIFF file as memory-mapped NumPy array.
 
     Raises:
-        ValueError: Image data in TIFF file are not memory-mappable.
+        ValueError:
+            Image data in TIFF file are not memory-mappable.
 
     """
     filename = os.fspath(filename)
@@ -1679,29 +1699,31 @@ class TiffWriter:
     Specifically, ExifIFD and GPSIFD tags are not supported.
 
     TiffWriter instances must be closed with :py:meth:`TiffWriter.close`,
-    which is automatically called when using the 'with' context manager.
+    which is automatically called when using the ``with`` context manager.
 
     TiffWriter instances are not thread-safe. All attributes are read-only.
 
     Parameters:
         file:
-            Specifies file to write.
+            File to write.
         mode:
             Binary file open mode if ``file`` is a file name.
-            The default is 'w', which opens files for writing, truncating
+            Defaults to ``'w'``, which opens files for writing, truncating
             existing files.
-            'x' opens files for exclusive creation, failing on existing files.
-            'r+' opens files for updating, enabling ``append``.
+            ``'x'`` opens files for exclusive creation, failing on existing
+            files.
+            ``'r+'`` opens files for updating, enabling ``append``.
         bigtiff:
             Write 64-bit BigTIFF formatted file, which can exceed 4 GB.
-            By default, a classic 32-bit TIFF file is written, which is
+            By default, write a classic 32-bit TIFF file, which is
             limited to 4 GB.
             If ``append`` is ``True``, the format of the existing file is used.
             Using BigTIFF with ``kind='imagej'`` produces a non-conformant
             file and raises a UserWarning.
         byteorder:
-            Endianness of TIFF format. One of '<', '>', '=', or '|'.
-            The default is the system's native byte order.
+            Endianness of TIFF format.
+            One of ``'<'``, ``'>'``, ``'='``, or ``'|'``.
+            Defaults to the system's native byte order.
         append:
             If ``file`` is an existing standard TIFF file, append image data
             and tags to the file.
@@ -1716,9 +1738,9 @@ class TiffWriter:
             Kind of TIFF file to write.
 
             If ``'ome'``, write OME-TIFF compatible file.
-            By default, the OME-TIFF format is used if the file name extension
-            contains '.ome.' and ``description`` is not specified in the first
-            call to :py:meth:`TiffWriter.write`.
+            By default, use the OME-TIFF format if the file name extension
+            contains ``'.ome.'`` and ``description`` is not specified in the
+            first call to :py:meth:`TiffWriter.write`.
             The format supports multiple image series up to 9 dimensions.
             The default axes order is TZC(S)YX(S).
             Refer to the OME model for restrictions of this format.
@@ -1736,14 +1758,14 @@ class TiffWriter:
             Suppresses auto-detection of OME-TIFF format from the file name
             extension.
             This is the default format used by tifffile if the file name
-            extension does not contain '.ome.' and ``metadata=None`` is not
-            passed to :py:meth:`TiffWriter.write`.
+            extension does not contain ``'.ome.'`` and ``metadata=None`` is
+            not passed to :py:meth:`TiffWriter.write`.
 
             If ``'generic'``, write generic TIFF file without extra metadata.
             Image series written to generic TIFF may not be recoverable.
 
             If ``None`` (default), ``'shaped'`` is used unless the file name
-            extension contains '.ome.', in which case ``'ome'`` is used.
+            extension contains ``'.ome.'``, in which case ``'ome'`` is used.
         imagej:
             Deprecated. Use ``kind='imagej'`` instead.
         ome:
@@ -1755,7 +1777,7 @@ class TiffWriter:
         ValueError:
             The file contains metadata and cannot be appended to
             without ``append='force'``.
-            ``mode`` is not 'r+' when ``append`` is ``True``.
+            ``mode`` is not ``'r+'`` when ``append`` is ``True``.
             ``byteorder`` is not a valid byte order character.
 
     """
@@ -1987,16 +2009,15 @@ class TiffWriter:
     ) -> tuple[int, int] | None:
         r"""Write multi-dimensional image to series of TIFF pages.
 
-        Metadata in JSON, ImageJ, or OME-XML format are written to the
-        ImageDescription tag of the first page of a series by default,
-        such that the image can later be read back as an array of the
-        same shape.
+        By default, write metadata in JSON, ImageJ, or OME-XML format to the
+        ImageDescription tag of the first page of a series, such that the
+        image can later be read back as an array of the same shape.
 
         The values of the ImageWidth, ImageLength, ImageDepth, and
         SamplesPerPixel tags are inferred from the last dimensions of the
         data's shape.
         The value of the SampleFormat tag is inferred from the data's dtype.
-        Image data are written uncompressed in one strip per plane by default.
+        By default, write image data uncompressed in one strip per plane.
         Dimensions higher than 2 to 4 (depending on photometric mode, planar
         configuration, and volumetric mode) are flattened and written as
         separate pages.
@@ -2026,34 +2047,36 @@ class TiffWriter:
                 (https://github.com/dask/dask/issues/8570).
             shape:
                 Shape of image to write.
-                The default is inferred from the ``data`` argument if possible.
+                By default, infer the shape from the ``data`` argument if
+                possible.
                 A ValueError is raised if the value is incompatible with
                 the ``data`` or other arguments.
             dtype:
                 NumPy data type of image to write.
-                The default is inferred from the ``data`` argument if possible.
+                By default, infer the dtype from the ``data`` argument if
+                possible.
                 A ValueError is raised if the value is incompatible with
                 the ``data`` argument.
             photometric:
                 Color space of image.
-                The default is inferred from the data shape, dtype, and the
+                By default, infer it from the data shape, dtype, and the
                 ``colormap`` argument.
                 A UserWarning is logged if RGB color space is auto-detected.
                 Specify this parameter to silence the warning and to avoid
                 ambiguities.
-                *MINISBLACK*: for bilevel and grayscale images, 0 is black.
-                *MINISWHITE*: for bilevel and grayscale images, 0 is white.
-                *RGB*: the image contains red, green and blue samples.
-                *SEPARATED*: the image contains CMYK samples.
-                *PALETTE*: the image is used as an index into a colormap.
-                *CFA*: the image is a Color Filter Array. The
+                ``MINISBLACK``: for bilevel and grayscale images, 0 is black.
+                ``MINISWHITE``: for bilevel and grayscale images, 0 is white.
+                ``RGB``: the image contains red, green and blue samples.
+                ``SEPARATED``: the image contains CMYK samples.
+                ``PALETTE``: the image is used as an index into a colormap.
+                ``CFA``: the image is a Color Filter Array. The
                 CFARepeatPatternDim, CFAPattern, and other DNG or TIFF/EP tags
                 must be specified in ``extratags`` to produce a valid file.
                 The value is written to the PhotometricInterpretation tag.
             planarconfig:
                 Interleaved or planar sample storage.
-                *CONTIG*: the last dimension contains samples.
-                *SEPARATE*: the 3rd or 4th last dimension contains samples.
+                ``CONTIG``: the last dimension contains samples.
+                ``SEPARATE``: the 3rd or 4th last dimension contains samples.
                 The default is inferred from the data shape and ``photometric``
                 mode.
                 If this parameter is set, extra samples are used to store
@@ -2061,11 +2084,11 @@ class TiffWriter:
                 The value is written to the PlanarConfiguration tag.
             extrasamples:
                 Interpretation of extra components in pixels.
-                *UNSPECIFIED*: no transparency information (default).
-                *ASSOCALPHA*: true transparency with premultiplied color.
-                *UNASSALPHA*: independent transparency masks.
+                ``UNSPECIFIED``: no transparency information (default).
+                ``ASSOCALPHA``: true transparency with premultiplied color.
+                ``UNASSALPHA``: independent transparency masks.
                 The values are written to the ExtraSamples tag unless
-                extrasamples is *False*.
+                extrasamples is ``False``.
             volumetric:
                 Volumetric image stored on single page via SGI ImageDepth tag.
                 The volumetric format is not part of the TIFF specification,
@@ -2074,7 +2097,7 @@ class TiffWriter:
                 storage.
             tile:
                 Shape ([depth,] length, width) of image tiles to write.
-                By default, image data are written in strips.
+                By default, write image data in strips.
                 The tile length and width must be a multiple of 16.
                 If a tile depth is provided, the SGI ImageDepth and TileDepth
                 tags are used to write volumetric data.
@@ -2084,12 +2107,12 @@ class TiffWriter:
                 TileDepth tags.
             rowsperstrip:
                 Number of rows per strip.
-                By default, strips are about 256 KB if ``compression`` is
+                By default, make strips about 256 KB if ``compression`` is
                 enabled, else rowsperstrip is set to the image length.
                 The value is written to the RowsPerStrip tag.
             bitspersample:
                 Number of bits per sample.
-                The default is the number of bits of the data's dtype.
+                Defaults to the number of bits of the data's dtype.
                 Different values per samples are not supported.
                 Unsigned integer data are packed into bytes as tightly as
                 possible.
@@ -2100,7 +2123,7 @@ class TiffWriter:
                 The value is written to the BitsPerSample tag.
             compression:
                 Compression scheme used on image data.
-                By default, image data are written uncompressed.
+                By default, write image data uncompressed.
                 Compression cannot be used to write contiguous series.
                 Compressors may require certain data shapes, types or value
                 ranges. For example, JPEG compression requires grayscale or
@@ -2108,7 +2131,7 @@ class TiffWriter:
                 JPEG compression is experimental. JPEG markers and TIFF tags
                 may not match.
                 Only a limited set of compression schemes are implemented.
-                'ZLIB' is short for ADOBE_DEFLATE.
+                ``'ZLIB'`` is short for ``ADOBE_DEFLATE``.
                 The value is written to the Compression tag.
             compressionargs:
                 Extra keyword arguments for compression codec.
@@ -2116,17 +2139,17 @@ class TiffWriter:
                 arguments.
             predictor:
                 Differencing predictor applied before compression.
-                By default, no operator is applied.
+                By default, apply no operator.
                 Predictors can only be used with certain compression schemes
                 and data types.
                 The value is written to the Predictor tag.
             subsampling:
                 Chroma subsampling factors for JPEG-compressed RGB images.
                 Values: (1, 1), (2, 1), (2, 2), or (4, 1).
-                The default is *(2, 2)*.
+                Defaults to ``(2, 2)``.
                 Currently applies to JPEG compression of RGB images only.
                 Images are stored in YCbCr color space, the value of the
-                PhotometricInterpretation tag is *YCBCR*.
+                PhotometricInterpretation tag is ``YCBCR``.
                 Segment widths must be a multiple of 8 times the horizontal
                 factor. Segment lengths and rowsperstrip must be a multiple
                 of 8 times the vertical factor.
@@ -2159,14 +2182,14 @@ class TiffWriter:
                 The value is written to the DateTime tag of the first page
                 of a series.
             resolution:
-                Number of pixels per ``resolutionunit`` in X and Y directions.
+                Number of pixels per ``resolutionunit`` in X and Y dimensions.
                 Values are float or rational numbers.
-                The default is (1.0, 1.0).
+                Defaults to ``(1.0, 1.0)``.
                 The values are written to the YResolution and XResolution tags.
             resolutionunit:
                 Unit of measurement for ``resolution`` values.
-                The default is *NONE* if ``resolution`` is not specified and
-                for ImageJ format, else *INCH*.
+                Defaults to ``NONE`` if ``resolution`` is not specified and
+                for ImageJ format, otherwise ``INCH``.
                 The value is written to the ResolutionUnit tags.
             subfiletype:
                 Bitfield to indicate kind of image.
@@ -2178,13 +2201,13 @@ class TiffWriter:
                 bitspersample must be 1).
             software:
                 Name of software used to create file.
-                Must be 7-bit ASCII. The default is 'tifffile.py'.
+                Must be 7-bit ASCII. Defaults to ``'tifffile.py'``.
                 Unless ``False``, the value is written to the Software tag of
                 the first page of a series.
             subifds:
                 Number of child IFDs to write per page (int or sequence).
                 If a sequence is given, its length is used (for example,
-                a ``TiffPage.subifds`` tuple).
+                a :py:attr:`TiffPage.subifds` tuple).
                 If greater than 0, the following ``subifds`` number of series
                 are written as child IFDs of the current series as a SubIFD
                 tree: all SubIFD offsets are stored directly in the parent's
@@ -2205,19 +2228,20 @@ class TiffWriter:
                 Additional metadata for ImageDescription or IJMetadata tags.
                 Metadata do not determine, but must match, how image data
                 is written to the file.
-                By default, the image shape and dtype are written in shaped
+                By default, write the image shape and dtype in shaped
                 format with no additional metadata keys.
                 If ``None``, or the ``shaped`` argument to
                 :py:class:`TiffWriter` is ``False``, no information in JSON
                 format is written to the ImageDescription tag.
-                The 'axes' item defines the character codes for dimensions in
-                ``data`` or ``shape``.
+                The ``'axes'`` item defines the character codes for
+                dimensions in ``data`` or ``shape``.
                 Refer to :py:class:`OmeXml` for supported keys when writing
                 OME-TIFF.
                 Refer to :py:func:`imagej_description` and
                 :py:func:`imagej_metadata_tag` for items supported
-                by the ImageJ format. Items 'Info', 'Labels', 'Ranges',
-                'LUTs', 'Plot', 'ROI', and 'Overlays' are written to the
+                by the ImageJ format.
+                Items ``'Info'``, ``'Labels'``, ``'Ranges'``, ``'LUTs'``,
+                ``'Plot'``, ``'ROI'``, and ``'Overlays'`` are written to the
                 IJMetadata and IJMetadataByteCounts tags.
                 Strings must be 7-bit ASCII.
                 Written with the first page of a series only.
@@ -2258,13 +2282,13 @@ class TiffWriter:
                 Cannot be used with the OME format.
             align:
                 Byte boundary on which to align image data in file.
-                The default is 16.
-                Use mmap.ALLOCATIONGRANULARITY for memory-mapped data.
+                Defaults to ``16``.
+                Use ``mmap.ALLOCATIONGRANULARITY`` for memory-mapped data.
                 Following contiguous writes are not aligned.
             maxworkers:
                 Maximum number of threads for compressing tiles or strips.
-                If ``None`` or *0*, use up to :py:attr:`_TIFF.MAXWORKERS` CPU
-                cores for compressing large segments.
+                If ``None`` or ``0``, use up to :py:attr:`_TIFF.MAXWORKERS`
+                CPU cores for compressing large segments.
                 Using multiple threads can significantly speed up this
                 function if the bottleneck is encoding the data, for example,
                 in case of large JPEG compressed tiles.
@@ -2272,14 +2296,14 @@ class TiffWriter:
                 threads might be detrimental.
             buffersize:
                 Approximate number of bytes to compress in one pass.
-                The default is :py:attr:`_TIFF.BUFFERSIZE` * 2.
+                Defaults to :py:attr:`_TIFF.BUFFERSIZE` * 2.
             returnoffset:
                 Return offset and byte count of memory-mappable image data.
 
         Returns:
-            If ``returnoffset`` is ``True`` and the image data in the file are
-            memory-mappable, return the offset and number of bytes of the
-            image data in the file.
+            Offset and number of bytes of the image data in the file,
+            if ``returnoffset`` is ``True`` and the image data in the file are
+            memory-mappable.
 
         """
         # TODO: refactor this function
@@ -2366,7 +2390,7 @@ class TiffWriter:
                 raise ValueError(msg)
 
         else:
-            # scalar, list, tuple, etc
+            # scalar, list, tuple, etc.
             # if dtype is not specified, default to float64
             datadtype = numpy.dtype(dtype).newbyteorder(byteorder)
             dataarray = numpy.asarray(data, datadtype, 'C')
@@ -2829,7 +2853,7 @@ class TiffWriter:
         photometricsamples = TIFF.PHOTOMETRIC_SAMPLES[photometric]
 
         if planarconfig and len(shape) <= (3 if volumetric else 2):
-            # TODO: raise error?
+            # TODO: raise error for planarconfig with 2D data?
             planarconfig = None
             if photometricsamples > 1:
                 photometric = MINISBLACK
@@ -2850,7 +2874,7 @@ class TiffWriter:
                 elif shape[-4 if volumetric else -3] in samples_set:
                     planarconfig = SEPARATE
                 elif shape[-1] > shape[-4 if volumetric else -3]:
-                    # TODO: deprecated this?
+                    # TODO: deprecate this inference?
                     planarconfig = SEPARATE
                 else:
                     planarconfig = CONTIG
@@ -3503,7 +3527,7 @@ class TiffWriter:
             msg = 'cannot write non-contiguous empty file'
             raise ValueError(msg)
 
-        # add extra tags from user; filter duplicate and select tags
+        # add extra tags from user, filter duplicate and select tags
         extratag: TagTuple
         tagset = {t[0] for t in tags}
         tagset.update(TIFF.TAG_FILTERED)
@@ -3723,8 +3747,9 @@ class TiffWriter:
 
         dataoffset: int = 0
 
-        # if not compressed or multi-tiled, write the first IFD and then
-        # all data contiguously; else, write all IFDs and data interleaved
+        # If not compressed or multi-tiled, write the first IFD and then
+        # all data contiguously.
+        # Otherwise, write all IFDs and data interleaved
         for pageindex in range(1 if contiguous else storedshape.frames):
             ifdpos = fhpos
             if ifdpos % 2:
@@ -4482,6 +4507,7 @@ class TiffWriter:
     ) -> None:
         self.close()
 
+    @override
     def __repr__(self) -> str:
         return f'<tifffile.TiffWriter {snipstr(self.filehandle.name, 32)!r}>'
 
@@ -4490,43 +4516,50 @@ class TiffWriter:
 class TiffFile:
     """Read image and metadata from TIFF file.
 
-    TiffFile instances must be closed with :py:meth:`TiffFile.close`, which
-    is automatically called when using the 'with' context manager.
+    TiffFile instances are not thread-safe. Attributes are read-only unless
+    the corresponding property defines a setter.
 
-    TiffFile instances are not thread-safe. All attributes are read-only.
+    TiffFile instances must be closed with :py:meth:`close`, which
+    is automatically called when using the ``with`` context manager.
 
     Parameters:
         file:
-            Specifies TIFF file to read.
+            TIFF file to read.
             File objects must be open in binary mode and positioned at the
             TIFF header.
         mode:
-            File open mode if ``file`` is file name. The default is 'rb'.
+            File open mode if ``file`` is a file name.
+            By default, open file for reading.
+            Files are always opened in binary mode.
+            Ignored for streams and other file objects.
         name:
             Name of file if ``file`` is file handle.
         offset:
             Start position of embedded file.
-            The default is the current file position.
+            Defaults to the current file position.
         size:
-            Size of embedded file. The default is the number of bytes
-            from the ``offset`` to the end of the file.
+            Size of embedded file.
+            Defaults to the number of bytes from the ``offset`` to the
+            end of the file.
         omexml:
-            OME metadata in XML format, for example, from external companion
-            file or sanitized XML overriding XML in file.
+            OME metadata in XML format.
+            For example, from external companion file
+            or sanitized XML overriding XML in file.
         superres:
             EER super-resolution level to decode.
-            The default is 0 (no super-resolution).
+            Defaults to ``0`` (no super-resolution).
         _multifile, _useframes, _root:
             Internal use.
         **is_flags:
             Override ``TiffFile.is_`` flags, for example:
 
-            ``is_ome=False``: disable processing of OME-XML metadata.
-            ``is_lsm=False``: disable special handling of LSM files.
-            ``is_ndpi=True``: force file to be NDPI format.
+            - ``is_ome=False``: disable processing of OME-XML metadata.
+            - ``is_lsm=False``: disable special handling of LSM files.
+            - ``is_ndpi=True``: force file to be NDPI format.
 
     Raises:
-        TiffFileError: Invalid TIFF structure.
+        TiffFileError:
+            Invalid TIFF structure.
 
     """
 
@@ -4714,7 +4747,7 @@ class TiffFile:
 
     @cached_property
     def fstat(self) -> Any:
-        """OS status of file handle descriptor, or None if unavailable."""
+        """OS status of file handle descriptor, if any."""
         try:
             return os.fstat(self._fh.fileno())
         except OSError:
@@ -4738,16 +4771,16 @@ class TiffFile:
         buffersize: int | None = None,
         fillvalue: float | None = None,
     ) -> NDArray[Any]:
-        """Return images from select pages as NumPy array.
+        """Return image data as NumPy array.
 
-        By default, the image array from the first level of the first series
-        is returned.
+        By default, return the image array from the first level of the first
+        series.
 
         Parameters:
             key:
-                Specifies which pages to return as array.
-                By default, the image of the specified ``series`` and ``level``
-                is returned.
+                Index, slice, or indices of pages to return as array.
+                By default, return the image of the specified ``series``
+                and ``level``.
                 If not ``None``, the images from the specified pages in the
                 whole file (if ``series`` is ``None``) or a specified series
                 are returned as a stacked array.
@@ -4755,17 +4788,17 @@ class TiffFile:
                 compatible with respect to shape, dtype, compression etc.
                 is undefined, that is, it may crash or return incorrect values.
             series:
-                Specifies which series of pages to return as array.
-                The default is 0.
+                Index of series of pages to return as array.
+                Defaults to ``0``.
             kind:
                 Series format kind, such as ``'ome'`` or ``'imagej'``.
-                By default, the format is auto-detected.
+                By default, auto-detect the format.
             level:
-                Specifies which level of multi-resolution series to return
-                as array. The default is 0.
+                Index of pyramid level to return as array.
+                Defaults to ``0``.
             squeeze:
                 Remove length-1 dimensions from image array, except X and Y.
-                If ``None`` (default), squeeze except for ``'shaped'`` series.
+                If ``None`` (default), squeeze except for "shaped" series.
                 If ``True``, always squeeze.
                 If ``False``, do not squeeze.
                 Single pages are returned as 5D array of shape
@@ -4775,19 +4808,15 @@ class TiffFile:
                 For example, ImageJ series and most commonly also OME series,
                 are returned in TZCYXS order.
             out:
-                Output array, *'memmap'*, or file for image data.
-                By default, a new NumPy array is created.
-                If a *numpy.ndarray*, a writable array to which the image
-                is copied.
-                If *'memmap'*, directly memory-map the image data in the
-                file if possible; else create a memory-mapped array in a
-                temporary file.
-                If a *string* or *open file*, the file used to create a
-                memory-mapped array.
+                Destination for image data.
+                By default, create a new NumPy array.
+                To write into an existing array, pass a writable, initialized
+                NumPy array of compatible shape and dtype.
+                Other options are described in :py:func:`create_output`.
             maxworkers:
                 Maximum number of threads to concurrently decode data from
                 multiple pages or compressed segments.
-                If ``None`` or *0*, use up to :py:attr:`_TIFF.MAXWORKERS`
+                If ``None`` or ``0``, use up to :py:attr:`_TIFF.MAXWORKERS`
                 threads. Reading data from file is limited to the main thread.
                 Using multiple threads can significantly speed up this
                 function if the bottleneck is decoding compressed data,
@@ -4797,16 +4826,16 @@ class TiffFile:
                 threads might be detrimental.
             buffersize:
                 Approximate number of bytes to read from file in one pass.
-                The default is :py:attr:`_TIFF.BUFFERSIZE`.
+                Defaults to :py:attr:`_TIFF.BUFFERSIZE`.
             fillvalue:
                 Value of empty and truncated segments, and missing pages.
                 Must be a scalar castable to the data type of the pages.
-                The default is :py:attr:`TiffPage.fillvalue`.
+                Defaults to :py:attr:`TiffPage.fillvalue`.
 
         Returns:
-            Images from specified pages. See ``TiffPage.asarray``
-            for operations that are applied (or not) to the image data
-            stored in the file.
+            Images from specified pages.
+            See :py:meth:`TiffPage.asarray` for operations that are applied
+            (or not) to the image data stored in the file.
 
         """
         if not self.pages:
@@ -4898,7 +4927,7 @@ class TiffFile:
         assert result is not None
 
         if key is None:
-            assert series is not None  # TODO: ?
+            assert series is not None
             if squeeze or (squeeze is None and series.kind != 'shaped'):
                 shape = squeeze_axes(series.shape, series.axes)[0]
             else:
@@ -4952,32 +4981,32 @@ class TiffFile:
         buffersize: int | None = None,
         fillvalue: float | None = None,
     ) -> DataArray:
-        """Return images from select pages as xarray DataArray.
+        """Return image data and selected metadata as xarray DataArray.
 
-        By default, the image array from the first level of the first series
-        is returned.
+        By default, return the image array from the first level of the
+        first series.
 
         Parameters:
             key:
-                Specifies which page to return as DataArray.
-                By default, the image of the specified ``series`` and ``level``
-                is returned.
-                If not ``None`` and an integer, the image from the specified
-                page is returned.
+                Index of page to return as DataArray.
+                By default, return the image of the specified ``series``
+                and ``level``.
+                If not ``None`` and an integer, return the image from the
+                specified page.
                 Requesting a DataArray from multiple pages (slice or sequence)
                 is not supported.
             series:
-                Specifies which series of pages to return as DataArray.
-                The default is 0.
+                Index of series of pages to return as DataArray.
+                Defaults to ``0``.
             kind:
                 Series format kind, such as ``'ome'`` or ``'imagej'``.
-                By default, the format is auto-detected.
+                By default, auto-detect the format.
             level:
-                Specifies which level of multi-resolution series to return
-                as DataArray. The default is 0.
+                Index of pyramid level to return as DataArray.
+                Defaults to ``0``.
             squeeze:
                 Remove length-1 dimensions from image array, except X and Y.
-                If ``None`` (default), squeeze except for ``'shaped'`` series.
+                If ``None`` (default), squeeze except for "shaped" series.
                 If ``True``, always squeeze.
                 If ``False``, do not squeeze.
             maxworkers:
@@ -4985,17 +5014,16 @@ class TiffFile:
                 See :py:meth:`TiffFile.asarray` for details.
             buffersize:
                 Approximate number of bytes to read from file in one pass.
-                The default is :py:attr:`_TIFF.BUFFERSIZE`.
+                Defaults to :py:attr:`_TIFF.BUFFERSIZE`.
             fillvalue:
                 Passed to :py:meth:`TiffFile.asarray`.
 
         Returns:
-            :
-                Image data with coordinates, dimensions, and attributes.
+            Image data with coordinates, dimensions, and attributes.
 
         """
         if not self.pages:
-            msg = 'empty xarray DataArrays not supported'
+            msg = 'empty xarray DataArray not supported'
             raise NotImplementedError(msg)
         if key is None and series is None:
             if squeeze is None or squeeze:
@@ -5054,29 +5082,29 @@ class TiffFile:
     ) -> ZarrTiffStore:
         """Return images from select pages as Zarr store.
 
-        By default, the images from the first series, including all levels,
-        are wrapped as a Zarr store.
+        By default, wrap the images from the first series, including all
+        levels, as a Zarr store.
 
         Parameters:
             key:
                 Index of page in file or series to wrap as Zarr store.
-                By default, a series is wrapped.
+                By default, wrap a series.
             series:
                 Index of series to wrap as Zarr store.
-                The default is 0 (if ``key`` is ``None``).
+                Defaults to ``0`` (if ``key`` is ``None``).
             kind:
                 Series format kind, such as ``'ome'`` or ``'imagej'``.
-                By default, the format is auto-detected.
+                By default, auto-detect the format.
             level:
                 Index of pyramid level in series to wrap as Zarr store.
-                By default, all levels are included as a multi-scale group.
+                By default, include all levels as a multi-scale group.
             squeeze:
                 Remove length-1 dimensions from image array, except X and Y.
-                If ``None`` (default), squeeze except for ``'shaped'`` series.
+                If ``None`` (default), squeeze except for "shaped" series.
                 If ``True``, always squeeze.
                 If ``False``, do not squeeze.
             **kwargs:
-                Additional arguments passed to :py:meth:`TiffPage.aszarr`
+                Arguments passed to :py:meth:`TiffPage.aszarr`
                 or :py:meth:`TiffPageSeries.aszarr`.
 
         """
@@ -5119,15 +5147,15 @@ class TiffFile:
         Call with parameters to get differently configured series::
 
             tif.series                  # default series,
-                                        # squeezed except 'shaped'
+                                        # squeezed except for "shaped" series
             tif.series(squeeze=True)    # always squeezed
             tif.series(squeeze=False)   # unsqueezed
             tif.series(kind='generic')  # specific kind
 
         Notes:
-            After accessing this property, ``TiffFile.pages`` might
-            contain ``TiffPage`` and ``TiffFrame`` instead of only ``TiffPage``
-            instances.
+            After accessing this property, :py:attr:`TiffFile.pages` might
+            contain :py:class:`TiffPage` and :py:class:`TiffFrame` instead
+            of only TiffPage instances.
 
         """
         return TiffSeries(self)
@@ -5147,7 +5175,7 @@ class TiffFile:
                 If a string, compute the specified kind directly.
             squeeze:
                 Remove length-1 dimensions from series, except X and Y.
-                If ``None``, squeeze except for ``'shaped'`` series.
+                If ``None``, squeeze except for "shaped" series.
                 If ``True``, always squeeze.
                 If ``False`` (default), do not squeeze.
 
@@ -5390,6 +5418,9 @@ class TiffFile:
         if capturemode is None or capturemode < 6:
             return
 
+        # TODO: ICC Profile specified by Model tag (272) if capturemode != 17
+        # https://github.com/imi-bigpicture/opentile/issues/107
+
         pages.cache = True
         pages.useframes = False
         pages._load()
@@ -5409,7 +5440,7 @@ class TiffFile:
                     page.shaped = (*page.shaped[:-1], 1)
 
     def __getattr__(self, name: str, /) -> Any:
-        """Return ``is_flag`` attributes from first page."""
+        """Return is_flag attributes from first page."""
         if name.startswith('is_') and name[3:] in TIFF.PAGE_FLAGS:
             if not self.pages:
                 return False
@@ -5430,9 +5461,11 @@ class TiffFile:
     ) -> None:
         self.close()
 
+    @override
     def __repr__(self) -> str:
         return f'<tifffile.TiffFile {snipstr(self._fh.name, 32)!r}>'
 
+    @override
     def __str__(self) -> str:
         return self._str()
 
@@ -5640,8 +5673,9 @@ class TiffFile:
     @cached_property
     def is_mdgel(self) -> bool:
         """File has MD Gel format."""
-        # Always load the second page into cache; MDFileTag metadata may be
-        # stored there even when page 0 already identifies as MD Gel.
+        # Always load the second page into cache.
+        # MDFileTag metadata may be stored there even when page 0 already
+        # identifies as MD Gel.
         try:
             page0_is_mdgel = self.pages.first.is_mdgel
         except IndexError:
@@ -5729,7 +5763,7 @@ class TiffFile:
 
     @cached_property
     def shaped_metadata(self) -> tuple[dict[str, Any], ...] | None:
-        """Tifffile metadata from JSON formatted ImageDescription tags."""
+        """Tifffile metadata from JSON ImageDescription tags, if any."""
         if not self.is_shaped:
             return None
         result = []
@@ -5745,7 +5779,7 @@ class TiffFile:
 
     @property
     def ome_metadata(self) -> str | None:
-        """OME XML metadata from ImageDescription tag."""
+        """OME XML metadata from ImageDescription tag, if any."""
         if not self.is_ome:
             return None
         # return xml2dict(self.pages.first.description)['OME']
@@ -5755,35 +5789,35 @@ class TiffFile:
 
     @property
     def scn_metadata(self) -> str | None:
-        """Leica SCN XML metadata from ImageDescription tag."""
+        """Leica SCN XML metadata from ImageDescription tag, if any."""
         if not self.is_scn:
             return None
         return self.pages.first.description
 
     @property
     def philips_metadata(self) -> str | None:
-        """Philips DP XML metadata from ImageDescription tag."""
+        """Philips DP XML metadata from ImageDescription tag, if any."""
         if not self.is_philips:
             return None
         return self.pages.first.description
 
     @property
     def indica_metadata(self) -> str | None:
-        """IndicaLabs XML metadata from ImageDescription tag."""
+        """IndicaLabs XML metadata from ImageDescription tag, if any."""
         if not self.is_indica:
             return None
         return self.pages.first.description
 
     @property
     def qpi_metadata(self) -> str | None:
-        """PerkinElmer QPI XML metadata from ImageDescription tag."""
+        """PerkinElmer QPI XML metadata from ImageDescription tag, if any."""
         if not self.is_qpi:
             return None
         return self.pages.first.description
 
     @property
     def bif_metadata(self) -> str | None:
-        """Ventana BIF XML metadata from XMP tag."""
+        """Ventana BIF XML metadata from XMP tag, if any."""
         if not self.is_bif:
             return None
         value = self.pages.first.tags.valueof(700)
@@ -5793,21 +5827,21 @@ class TiffFile:
 
     @property
     def avs_metadata(self) -> str | None:
-        """Argos AVS XML metadata from tag 65000."""
+        """Argos AVS XML metadata from tag 65000, if any."""
         if not self.is_avs:
             return None
         return self.pages.first.tags.valueof(65000)
 
     @property
     def lsm_metadata(self) -> dict[str, Any] | None:
-        """LSM metadata from CZ_LSMINFO tag."""
+        """LSM metadata from CZ_LSMINFO tag, if any."""
         if not self.is_lsm:
             return None
         return self.pages.first.tags.valueof(34412)  # CZ_LSMINFO
 
     @cached_property
     def stk_metadata(self) -> dict[str, Any] | None:
-        """STK metadata from UIC tags."""
+        """STK metadata from UIC tags, if any."""
         if not self.is_stk:
             return None
         page = self.pages.first
@@ -5854,7 +5888,7 @@ class TiffFile:
 
     @cached_property
     def imagej_metadata(self) -> dict[str, Any] | None:
-        """ImageJ metadata from ImageDescription and IJMetadata tags."""
+        """ImageJ metadata from ImageDescription / IJMetadata tags, if any."""
         if not self.is_imagej:
             return None
         page = self.pages.first
@@ -5873,7 +5907,7 @@ class TiffFile:
 
     @cached_property
     def fluoview_metadata(self) -> dict[str, Any] | None:
-        """FluoView metadata from MM_Header and MM_Stamp tags."""
+        """FluoView metadata from MM_Header and MM_Stamp tags, if any."""
         if not self.is_fluoview:
             return None
         result = {}
@@ -5890,7 +5924,7 @@ class TiffFile:
         value = page.tags.valueof(34362)  # MM_Stamp
         if value is not None:
             result['Stamp'] = value
-        # skip parsing image description; not reliable
+        # skip parsing image description: not reliable
         # try:
         #     t = fluoview_description_metadata(page.image_description)
         #     if t is not None:
@@ -5904,14 +5938,14 @@ class TiffFile:
 
     @property
     def nih_metadata(self) -> dict[str, Any] | None:
-        """NIHImage metadata from NIHImageHeader tag."""
+        """NIHImage metadata from NIHImageHeader tag, if any."""
         if not self.is_nih:
             return None
         return self.pages.first.tags.valueof(43314)  # NIHImageHeader
 
     @property
     def fei_metadata(self) -> dict[str, Any] | None:
-        """FEI metadata from SFEG or HELIOS tags."""
+        """FEI metadata from SFEG or HELIOS tags, if any."""
         if not self.is_fei:
             return None
         tags = self.pages.first.tags
@@ -5924,14 +5958,14 @@ class TiffFile:
 
     @property
     def sem_metadata(self) -> dict[str, Any] | None:
-        """SEM metadata from CZ_SEM tag."""
+        """SEM metadata from CZ_SEM tag, if any."""
         if not self.is_sem:
             return None
         return self.pages.first.tags.valueof(34118)
 
     @cached_property
     def sis_metadata(self) -> dict[str, Any] | None:
-        """Olympus SIS metadata from OlympusSIS and OlympusINI tags."""
+        """Olympus SIS metadata from OlympusSIS and OlympusINI tags, if any."""
         if not self.is_sis and not self.pages.first.is_sis:
             return None
         tags = self.pages.first.tags
@@ -5948,7 +5982,7 @@ class TiffFile:
 
     @cached_property
     def mdgel_metadata(self) -> dict[str, Any] | None:
-        """MD-GEL metadata from MDFileTag tags."""
+        """MD-GEL metadata from MDFileTag tags, if any."""
         if not self.is_mdgel:
             return None
         if 33445 in self.pages.first.tags:
@@ -5972,38 +6006,38 @@ class TiffFile:
 
     @property
     def eer_metadata(self) -> dict[str, Any] | None:
-        """EER metadata from tags 65001-65009."""
+        """EER metadata from tags 65001-65009, if any."""
         if not self.is_eer:
             return None
         return self.pages.first.eer_tags
 
     @property
     def nuvu_metadata(self) -> dict[str, Any] | None:
-        """Nuvu metadata from tags >= 65000."""
+        """Nuvu metadata from tags >= 65000, if any."""
         if not self.is_nuvu:
             return None
         return self.pages.first.nuvu_tags
 
     @property
     def andor_metadata(self) -> dict[str, Any] | None:
-        """Andor metadata from Andor tags."""
+        """Andor metadata from Andor tags, if any."""
         return self.pages.first.andor_tags
 
     @property
     def epics_metadata(self) -> dict[str, Any] | None:
-        """EPICS metadata from areaDetector tags."""
+        """EPICS metadata from areaDetector tags, if any."""
         return self.pages.first.epics_tags
 
     @property
     def tvips_metadata(self) -> dict[str, Any] | None:
-        """TVIPS metadata from tag."""
+        """TVIPS metadata from TVIPS tag, if any."""
         if not self.is_tvips:
             return None
         return self.pages.first.tags.valueof(37706)
 
     @cached_property
     def metaseries_metadata(self) -> dict[str, Any] | None:
-        """MetaSeries metadata from ImageDescription tag of first page."""
+        """MetaSeries metadata from ImageDescription tag, if any."""
         # TODO: remove this? It is a per page property
         if not self.is_metaseries:
             return None
@@ -6011,31 +6045,30 @@ class TiffFile:
 
     @cached_property
     def pilatus_metadata(self) -> dict[str, Any] | None:
-        """Pilatus metadata from ImageDescription tag."""
+        """Pilatus metadata from ImageDescription tag, if any."""
         if not self.is_pilatus:
             return None
         return pilatus_description_metadata(self.pages.first.description)
 
     @cached_property
     def trestle_metadata(self) -> dict[str, Any] | None:
-        """Trestle metadata from ImageDescription tag."""
+        """Trestle metadata from ImageDescription tag, if any."""
         if not self.is_trestle:
             return None
         return trestle_description_metadata(self.pages.first.description)
 
     @cached_property
     def micromanager_metadata(self) -> dict[str, Any] | None:
-        """Non-TIFF Micro-Manager metadata."""
+        """Non-TIFF Micro-Manager metadata, if any."""
         if not self.is_micromanager:
             return None
         return read_micromanager_metadata(self._fh)
 
     @cached_property
     def scanimage_metadata(self) -> dict[str, Any] | None:
-        """ScanImage non-varying frame and ROI metadata.
+        """ScanImage non-varying frame and ROI metadata, if any.
 
-        The returned dict may contain 'FrameData', 'RoiGroups', and 'version'
-        keys.
+        May contain ``'FrameData'``, ``'RoiGroups'``, and ``'version'`` keys.
 
         Varying frame data can be found in the ImageDescription tags.
 
@@ -6054,33 +6087,33 @@ class TiffFile:
 
     @property
     def geotiff_metadata(self) -> dict[str, Any] | None:
-        """GeoTIFF metadata from tags."""
+        """GeoTIFF metadata from tags, if any."""
         if not self.is_geotiff:
             return None
         return self.pages.first.geotiff_tags
 
     @property
     def gdal_metadata(self) -> dict[str, Any] | None:
-        """GDAL XML metadata from GDAL_METADATA tag."""
+        """GDAL XML metadata from GDAL_METADATA tag, if any."""
         if not self.is_gdal:
             return None
         return self.pages.first.tags.valueof(42112)
 
     @cached_property
     def gdal_structural_metadata(self) -> dict[str, Any] | None:
-        """Non-TIFF GDAL structural metadata."""
+        """Non-TIFF GDAL structural metadata, if any."""
         return read_gdal_structural_metadata(self._fh)
 
     @cached_property
     def astrotiff_metadata(self) -> dict[str, Any] | None:
-        """AstroTIFF metadata from ImageDescription tag."""
+        """AstroTIFF metadata from ImageDescription tag, if any."""
         if not self.is_astrotiff:
             return None
         return astrotiff_description_metadata(self.pages.first.description)
 
     @cached_property
     def streak_metadata(self) -> dict[str, Any] | None:
-        """Hamamatsu streak metadata from ImageDescription tag."""
+        """Hamamatsu streak metadata from ImageDescription tag, if any."""
         if not self.is_streak:
             return None
         return streak_description_metadata(
@@ -6089,21 +6122,21 @@ class TiffFile:
 
     @cached_property
     def c2pa_metadata(self) -> bytes | None:
-        """C2PA manifest from C2PAManifestStore tag of last page."""
+        """C2PA manifest from C2PAManifestStore tag of last page, if any."""
         if not self.is_c2pa:
             return None
         return self.pages.get(-1).aspage().tags.valueof(52545)
 
     @cached_property
     def flimage_metadata(self) -> dict[str, Any] | None:
-        """FLIMage metadata from ImageDescription tag."""
+        """FLIMage metadata from ImageDescription tag, if any."""
         if not self.is_flimage:
             return None
         return flimage_description_metadata(self.pages.first.description)
 
     @cached_property
     def huron_metadata(self) -> dict[str, Any] | None:
-        """Huron metadata from ImageDescription tag."""
+        """Huron metadata from ImageDescription tag, if any."""
         if not self.is_huron:
             return None
         return huron_description_metadata(self.pages.first.description)
@@ -6200,6 +6233,7 @@ class TiffFormat:
         """Format is 32-bit TIFF with 64-bit offsets used by NDPI."""
         return self.version == 42 and self.offsetsize == 8
 
+    @override
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, TiffFormat):
             return NotImplemented
@@ -6209,15 +6243,18 @@ class TiffFormat:
             other.offsetsize,
         )
 
+    @override
     def __hash__(self) -> int:
         return self._hash
 
+    @override
     def __repr__(self) -> str:
         bits = '32' if self.version == 42 else '64'
         endian = 'little' if self.byteorder == '<' else 'big'
         ndpi = ' with 64-bit offsets' if self.is_ndpi else ''
         return f'<tifffile.TiffFormat {bits}-bit {endian}-endian{ndpi}>'
 
+    @override
     def __str__(self) -> str:
         return indent(
             repr(self),
@@ -6245,7 +6282,8 @@ class TiffPage:
             Not used. For API compatibility with TiffFrame.
 
     Raises:
-        TiffFileError: Invalid TIFF structure.
+        TiffFileError:
+            Invalid TIFF structure.
 
     """
 
@@ -6279,7 +6317,7 @@ class TiffPage:
 
     axes: str
     """Character codes for dimensions in image array:
-    'S' sample, 'X' width, 'Y' length, 'Z' depth.
+    ``'S'`` sample, ``'X'`` width, ``'Y'`` length, ``'Z'`` depth.
     """
 
     dataoffsets: tuple[int, ...]
@@ -6291,7 +6329,7 @@ class TiffPage:
     _dtype: numpy.dtype[Any] | None
     _index: tuple[int, ...]  # index of page in IFD tree
 
-    # default properties; might be updated from tags
+    # default properties, might be updated from tags
 
     subfiletype: int = 0
     """:py:class:`FILETYPE` kind of image."""
@@ -6472,7 +6510,7 @@ class TiffPage:
             logger().warning(f'{self!r} invalid {self.subfiletype=}')
             self.subfiletype = 0
 
-        # consolidate private tags; remove them from self.tags
+        # consolidate private tags, remove them from self.tags
         # if self.is_andor:
         #     self.andor_tags
         # elif self.is_epics:
@@ -6858,7 +6896,7 @@ class TiffPage:
     def init_decode(self) -> None:
         """Initialize decode function from the main thread.
 
-        :py:meth:`decode` is a :py:func:`functools.cached_property` and is not
+        :py:meth:`decode` is a ``functools.cached_property`` and is not
         thread-safe on first access. Call this method from the main thread
         before decoding segments concurrently to avoid a race condition where
         multiple threads compute the decoder simultaneously.
@@ -6885,12 +6923,13 @@ class TiffPage:
                 if any.
 
         Returns:
-            :
-                - Decoded segment or ``None`` for empty segments.
-                - Position of segment in image array of normalized shape
-                  (separate sample, depth, length, width, contig sample).
-                - Shape of segment (depth, length, width, contig samples).
-                  The shape of strips depends on their linear index.
+            Tuple of decoded segment, its position in array, and its shape.
+
+            - Decoded segment or ``None`` for empty segments.
+            - Position of segment in image array of normalized shape
+              (separate sample, depth, length, width, contig sample).
+            - Shape of segment (depth, length, width, contig samples).
+              The shape of strips depends on their linear index.
 
         Raises:
             ValueError or NotImplementedError:
@@ -7073,7 +7112,7 @@ class TiffPage:
                     data = data[:size]
                 if data.size == size:
                     # complete tile
-                    # data might be non-contiguous; cannot reshape inplace
+                    # data might be non-contiguous: cannot reshape inplace
                     return data.reshape(shape)
                 try:
                     # data fills remaining space
@@ -7552,6 +7591,8 @@ class TiffPage:
         dtypechar = dtype.char
         dtypeitemsize = dtype.itemsize
         use_bitorder = self.fillorder == 2
+        # last strip may decompress to more rows than remain in image
+        segsize = stdepth * stlength * stwidth * samples
 
         if decompress is None and unpredict is None:
 
@@ -7603,8 +7644,7 @@ class TiffPage:
                 if use_bitorder:
                     data = imagecodecs.bitorder_decode(data)
                 # TODO: calculate correct size for packed integers
-                size = shape[0] * shape[1] * shape[2] * shape[3]
-                data = decompress(data, out=size * dtypeitemsize)
+                data = decompress(data, out=segsize * dtypeitemsize)
                 data_array = unpack(data)
                 data_array = reshape(
                     data_array, segmentindex, shape, _fillvalue
@@ -7667,8 +7707,7 @@ class TiffPage:
                 if use_bitorder:
                     data = imagecodecs.bitorder_decode(data)
                 # TODO: calculate correct size for packed integers
-                size = shape[0] * shape[1] * shape[2] * shape[3]
-                data = decompress(data, out=size * dtypeitemsize)
+                data = decompress(data, out=segsize * dtypeitemsize)
                 data_array = unpack(data)
                 data_array = reshape(
                     data_array, segmentindex, shape, _fillvalue
@@ -7726,18 +7765,18 @@ class TiffPage:
                 Reentrant lock to synchronize file seeks and reads.
             maxworkers:
                 Maximum number of threads to concurrently decode segments.
-                The default is :py:attr:`TiffPage.maxworkers`.
+                Defaults to :py:attr:`TiffPage.maxworkers`.
             func:
                 Function to process decoded segment.
-                The default yields each decoded result unmodified.
+                By default, yield each decoded result unmodified.
             sort:
                 Read order by file offset rather than segment index.
             buffersize:
                 Approximate number of bytes to read from file in one pass.
-                The default is :py:attr:`_TIFF.BUFFERSIZE`.
+                Defaults to :py:attr:`_TIFF.BUFFERSIZE`.
             fillvalue:
                 Value of truncated and padded parts of segments.
-                The default is :py:attr:`TiffPage.fillvalue`.
+                Defaults to :py:attr:`TiffPage.fillvalue`.
             _fullsize:
                 Internal use.
 
@@ -7814,26 +7853,16 @@ class TiffPage:
     def asarray(
         self,
         *,
-        out: OutputType = None,
         squeeze: bool = True,
         lock: contextlib.AbstractContextManager[Any] | None = None,
         maxworkers: int | None = None,
         buffersize: int | None = None,
         fillvalue: float | None = None,
+        out: OutputType = None,
     ) -> NDArray[Any]:
-        """Return image from page as NumPy array.
+        """Return image data as NumPy array.
 
         Parameters:
-            out:
-                Output array, *'memmap'*, or file for image data.
-                By default, a new NumPy array is created.
-                If a *numpy.ndarray*, a writable array to which the image
-                is copied.
-                If *'memmap'*, directly memory-map the image data in the
-                file if possible; else create a memory-mapped array in a
-                temporary file.
-                If a *string* or *open file*, the file used to create a
-                memory-mapped array.
             squeeze:
                 Remove length-1 dimensions from image array, except X and Y.
                 If ``True`` (default), squeeze.
@@ -7841,18 +7870,24 @@ class TiffPage:
                 5-dimensional shape :py:attr:`TiffPage.shaped`.
             lock:
                 Reentrant lock to synchronize seeks and reads from file.
-                The default is the lock of the parent's file handle.
+                Defaults to the lock of the parent's file handle.
             maxworkers:
                 Maximum number of threads to concurrently decode segments.
-                If ``None`` or *0*, use up to :py:attr:`_TIFF.MAXWORKERS`
+                If ``None`` or ``0``, use up to :py:attr:`_TIFF.MAXWORKERS`
                 threads. See remarks in :py:meth:`TiffFile.asarray`.
             buffersize:
                 Approximate number of bytes to read from file in one pass.
-                The default is :py:attr:`_TIFF.BUFFERSIZE`.
+                Defaults to :py:attr:`_TIFF.BUFFERSIZE`.
             fillvalue:
                 Value of empty and truncated segments.
                 Must be a scalar castable to the data type of the page.
-                The default is :py:attr:`TiffPage.fillvalue`.
+                Defaults to :py:attr:`TiffPage.fillvalue`.
+            out:
+                Destination for image data.
+                By default, create a new NumPy array.
+                To write into an existing array, pass a writable, initialized
+                NumPy array of compatible shape and dtype.
+                Other options are described in :py:func:`create_output`.
 
         Returns:
             NumPy array of decompressed, unpredicted, and unpacked image data
@@ -8056,14 +8091,14 @@ class TiffPage:
         return result
 
     def asxarray(self, **kwargs: Any) -> DataArray:
-        """Return image data from page as xarray DataArray.
+        """Return image data and selected metadata as xarray DataArray.
 
         Parameters:
-            **kwargs: Passed to :py:meth:`asarray`.
+            **kwargs:
+                Passed to :py:meth:`asarray`.
 
         Returns:
-            :
-                Image data with coordinates, dimensions, and attributes.
+            Image data with coordinates, dimensions, and attributes.
 
         """
         from xarray import DataArray
@@ -8080,7 +8115,8 @@ class TiffPage:
         """Return image from page as Zarr store.
 
         Parameters:
-            **kwargs: Passed to :py:class:`ZarrTiffStore`.
+            **kwargs:
+                Passed to :py:class:`ZarrTiffStore`.
 
         """
         from .zarr import ZarrTiffStore
@@ -8116,7 +8152,7 @@ class TiffPage:
                 raise ValueError(msg)
             if uint8:
                 if colormap.max() > 255:
-                    colormap = colormap >> 8  # type: ignore[assignment]
+                    colormap = colormap >> 8
                 colormap = colormap.astype(numpy.uint8)
             if 'S' in keyframe.axes:
                 data = data[..., 0] if keyframe.planarconfig == 1 else data[0]
@@ -8194,12 +8230,12 @@ class TiffPage:
 
     @property
     def keyframe(self) -> TiffPage:
-        """Self; TiffPage is its own keyframe."""
+        """Self as keyframe."""
         return self
 
     @keyframe.setter
     def keyframe(self, page: TiffPage) -> None:
-        return  # TiffPage is its own keyframe; only TiffFrame overrides this
+        return  # TiffPage is its own keyframe: only TiffFrame overrides this
 
     @property
     def name(self) -> str:
@@ -8262,7 +8298,7 @@ class TiffPage:
 
     @cached_property
     def attrs(self) -> dict[str, Any]:
-        """Metadata dictionary for image array."""
+        """Selected metadata."""
         attrs: dict[str, Any] = {}
         attrs['photometric'] = enumarg(
             PHOTOMETRIC, self.photometric
@@ -8318,7 +8354,8 @@ class TiffPage:
                 Fill value. If ``None``, :py:attr:`TiffPage.nodata` is used.
 
         Raises:
-            ValueError: ``value`` is not castable to data type of page.
+            ValueError:
+                ``value`` is not castable to data type of page.
 
         """
         dtype = self._dtype
@@ -8348,17 +8385,17 @@ class TiffPage:
 
     @property
     def colormap(self) -> NDArray[numpy.uint16] | None:
-        """Value of Colormap tag."""
+        """Value of Colormap tag, if any."""
         return self.tags.valueof(320)
 
     @property
     def iccprofile(self) -> bytes | None:
-        """Value of InterColorProfile tag."""
+        """Value of InterColorProfile tag, if any."""
         return self.tags.valueof(34675)
 
     @property
     def transferfunction(self) -> NDArray[numpy.uint16] | None:
-        """Value of TransferFunction tag."""
+        """Value of TransferFunction tag, if any."""
         return self.tags.valueof(301)
 
     def get_resolution(
@@ -8368,9 +8405,9 @@ class TiffPage:
     ) -> tuple[float, float]:
         """Return number of pixels per unit in X and Y dimensions.
 
-        By default, the raw XResolution and YResolution rational tag values
-        are returned without any unit conversion.
-        Missing tag values are set to 1.
+        By default, return the raw XResolution and YResolution rational tag
+        values without any unit conversion.
+        Missing tag values are set to ``1``.
 
         Parameters:
             unit:
@@ -8387,8 +8424,8 @@ class TiffPage:
                 divided by the scale for ``unit``.
                 If only ``scale`` is given (``unit=None``), it is applied
                 directly to the raw tag values.
-                The default, when neither ``unit`` nor ``scale`` is given,
-                is 1 (no conversion).
+                Defaults to ``1`` (no conversion) when neither ``unit``
+                nor ``scale`` are given.
 
         Returns:
             Number of pixels per unit in X and Y dimensions.
@@ -8437,7 +8474,7 @@ class TiffPage:
 
     @cached_property
     def resolution(self) -> tuple[float, float]:
-        """Number of pixels per resolutionunit in X and Y directions."""
+        """Number of pixels per resolutionunit in X and Y dimensions."""
         # values are returned in (somewhat unexpected) XY order to
         # keep symmetry with the TiffWriter.write resolution argument
         return self.get_resolution()
@@ -8449,7 +8486,7 @@ class TiffPage:
 
     @property
     def datetime(self) -> DateTime | None:
-        """Date and time of image creation."""
+        """Date and time of image creation, if any."""
         value = self.tags.valueof(306)
         if value is None:
             return None
@@ -8500,9 +8537,9 @@ class TiffPage:
             if self.imagedepth > 1:
                 shape.append(self.imagedepth)
             shape.append(math.ceil(self.imagelength / self.rowsperstrip))
-            shape.append(1)  # strips span full image width; single chunk in X
+            shape.append(1)  # strips span full image width: single chunk in X
         if self.planarconfig == 1 and self.samplesperpixel > 1:
-            shape.append(1)  # contig samples; single chunk in S
+            shape.append(1)  # contig samples: single chunk in S
         return tuple(shape)
 
     @cached_property
@@ -8548,7 +8585,7 @@ class TiffPage:
 
     @cached_property
     def pages(self) -> TiffPages | None:
-        """Sequence of sub-pages, SubIFDs."""
+        """Sequence of sub-pages, SubIFDs, if any."""
         if 330 not in self.tags:
             return None
         return TiffPages(self, index=self.index)
@@ -8649,10 +8686,12 @@ class TiffPage:
             and self.dataoffsets[0] % self.dtype.itemsize == 0
         )
 
+    @override
     def __repr__(self) -> str:
         index = self._index if len(self._index) > 1 else self._index[0]
         return f'<tifffile.TiffPage {index} @{self.offset}>'
 
+    @override
     def __str__(self) -> str:
         return self._str()
 
@@ -8723,7 +8762,7 @@ class TiffPage:
         return '\n\n'.join(info_list)
 
     def _sample_names(self) -> list[str] | None:
-        """Return names of samples."""
+        """Return names of samples, if any."""
         if 'S' not in self.axes:
             return None
         samples = self.shape[self.axes.find('S')]
@@ -8766,7 +8805,7 @@ class TiffPage:
 
     @cached_property
     def eer_tags(self) -> dict[str, Any] | None:
-        """Consolidated metadata from EER tags 65001-65009."""
+        """Consolidated metadata from EER tags 65001-65009, if any."""
         if not self.is_eer:
             return None
         result = {}
@@ -8789,7 +8828,7 @@ class TiffPage:
 
     @cached_property
     def nuvu_tags(self) -> dict[str, Any] | None:
-        """Consolidated metadata from Nuvu tags."""
+        """Consolidated metadata from Nuvu tags, if any."""
         if not self.is_nuvu:
             return None
         result: dict[str, Any] = {}
@@ -8812,7 +8851,7 @@ class TiffPage:
 
     @cached_property
     def andor_tags(self) -> dict[str, Any] | None:
-        """Consolidated metadata from Andor tags."""
+        """Consolidated metadata from Andor tags, if any."""
         if not self.is_andor:
             return None
         result = {'Id': self.tags[4864].value}  # AndorId
@@ -8830,7 +8869,7 @@ class TiffPage:
 
     @cached_property
     def epics_tags(self) -> dict[str, Any] | None:
-        """Consolidated metadata from EPICS areaDetector tags.
+        """Consolidated metadata from EPICS areaDetector tags, if any.
 
         Use the :py:func:`epics_datetime` function to get a datetime object
         from the epicsTSSec and epicsTSNsec tags.
@@ -8866,7 +8905,7 @@ class TiffPage:
 
     @cached_property
     def ndpi_tags(self) -> dict[str, Any] | None:
-        """Consolidated metadata from Hamamatsu NDPI tags."""
+        """Consolidated metadata from Hamamatsu NDPI tags, if any."""
         # TODO: parse 65449 ini style comments
         if not self.is_ndpi:
             return None
@@ -8894,7 +8933,7 @@ class TiffPage:
 
     @cached_property
     def geotiff_tags(self) -> dict[str, Any] | None:
-        """Consolidated metadata from GeoTIFF tags."""
+        """Consolidated metadata from GeoTIFF tags, if any."""
         if not self.is_geotiff:
             return None
         tags = self.tags
@@ -9016,7 +9055,7 @@ class TiffPage:
 
     @cached_property
     def shaped_description(self) -> str | None:
-        """Shaped array description string, or None if absent."""
+        """Shaped array description string, if any."""
         for description in (self.description, self.description1):
             if not description or '"mibi.' in description:
                 continue
@@ -9028,7 +9067,7 @@ class TiffPage:
 
     @cached_property
     def imagej_description(self) -> str | None:
-        """ImageJ description string, or None if absent."""
+        """ImageJ description string, if any."""
         for description in (self.description, self.description1):
             if not description:
                 continue
@@ -9166,7 +9205,7 @@ class TiffPage:
 
     @property
     def is_vista(self) -> bool:
-        """Software tag is 'ISS Vista'."""
+        """Software tag is ``'ISS Vista'``."""
         return self.software == 'ISS Vista'
 
     @property
@@ -9575,7 +9614,8 @@ class TiffFrame:
         """Remove frame from main IFD chain.
 
         Parameters:
-            **kwargs: Arguments passed to :py:meth:`TiffPage.delete`.
+            **kwargs:
+                Passed to :py:meth:`TiffPage.delete`.
 
         """
         return TiffPage.delete(self, **kwargs)  # type: ignore[arg-type]
@@ -9609,19 +9649,21 @@ class TiffFrame:
         return page
 
     def asarray(self, **kwargs: Any) -> NDArray[Any]:
-        """Return image from frame as NumPy array.
+        """Return image data as NumPy array.
 
         Parameters:
-            **kwargs: Arguments passed to :py:meth:`TiffPage.asarray`.
+            **kwargs:
+                Passed to :py:meth:`TiffPage.asarray`.
 
         """
         return TiffPage.asarray(self, **kwargs)  # type: ignore[arg-type]
 
     def asxarray(self, **kwargs: Any) -> DataArray:
-        """Return image data from frame as xarray DataArray.
+        """Return image data and selected metadata as xarray DataArray.
 
         Parameters:
-            **kwargs: Arguments passed to :py:meth:`TiffPage.asarray`.
+            **kwargs:
+                Passed to :py:meth:`TiffPage.asarray`.
 
         """
         return TiffPage.asxarray(self, **kwargs)  # type: ignore[arg-type]
@@ -9630,7 +9672,8 @@ class TiffFrame:
         """Return image from frame as Zarr store.
 
         Parameters:
-            **kwargs: Arguments passed to :py:class:`ZarrTiffStore`.
+            **kwargs:
+                Passed to :py:class:`ZarrTiffStore`.
 
         """
         from .zarr import ZarrTiffStore
@@ -9651,7 +9694,8 @@ class TiffFrame:
         """Return iterator over decoded tiles or strips.
 
         Parameters:
-            **kwargs: Arguments passed to :py:meth:`TiffPage.segments`.
+            **kwargs:
+                Passed to :py:meth:`TiffPage.segments`.
 
         :meta private:
 
@@ -9670,7 +9714,7 @@ class TiffFrame:
 
     @property
     def keyframe(self) -> TiffPage | None:
-        """TiffPage with same hash as this frame."""
+        """TiffPage with same hash as this frame, if any."""
         return self._keyframe
 
     @keyframe.setter
@@ -9812,7 +9856,7 @@ class TiffFrame:
 
     @property
     def dtype(self) -> numpy.dtype[Any] | None:
-        """Data type of image array in page."""
+        """Data type of image array in page, if any."""
         assert self._keyframe is not None
         return self._keyframe.dtype
 
@@ -9841,7 +9885,7 @@ class TiffFrame:
 
     @property
     def resolution(self) -> tuple[float, float]:
-        """Number of pixels per resolutionunit in X and Y directions."""
+        """Number of pixels per resolutionunit in X and Y dimensions."""
         assert self._keyframe is not None
         return self._keyframe.resolution
 
@@ -9853,7 +9897,7 @@ class TiffFrame:
 
     @property
     def datetime(self) -> DateTime | None:
-        """Date and time of image creation."""
+        """Date and time of image creation, if any."""
         # TODO: TiffFrame.datetime can differ from TiffPage.datetime?
         assert self._keyframe is not None
         return self._keyframe.datetime
@@ -9876,10 +9920,12 @@ class TiffFrame:
         assert self._keyframe is not None
         return self._keyframe.decode
 
+    @override
     def __repr__(self) -> str:
         index = self._index if len(self._index) > 1 else self._index[0]
         return f'<tifffile.TiffFrame {index} @{self.offset}>'
 
+    @override
     def __str__(self) -> str:
         return self._str()
 
@@ -9922,10 +9968,10 @@ class TiffPages(Sequence[TiffPage | TiffFrame]):
 
     Parameters:
         arg:
-            If a *TiffFile*, the file position must be at offset to offset to
-            TiffPage.
-            If a *TiffPage* or *TiffFrame*, page offsets are read from the
-            SubIFDs tag.
+            If a :py:class:`TiffFile`, the file position must be at offset
+            to offset to TiffPage.
+            If a :py:class:`TiffPage` or :py:class:`TiffFrame`, page offsets
+            are read from the SubIFDs tag.
             Only the first page is initially read from the file.
         index:
             Position of IFD chain in IFD tree.
@@ -9935,7 +9981,7 @@ class TiffPages(Sequence[TiffPage | TiffFrame]):
     parent: TiffFile | None = None
     """TiffFile instance pages belong to."""
 
-    _offsets: list[int]  # file offsets of known IFDs; grows lazily
+    _offsets: list[int]  # file offsets of known IFDs, grows lazily
     _loaded: dict[int, TiffPage | TiffFrame]  # index -> loaded page/frame
     _keyframe: TiffPage | None
     _tiffpage: type[TiffPage | TiffFrame]  # class used for reading pages
@@ -10056,7 +10102,7 @@ class TiffPages(Sequence[TiffPage | TiffFrame]):
 
     @property
     def useframes(self) -> bool:
-        """Use TiffFrame (True) or TiffPage (False)."""
+        """Type of cached pages, TiffFrame (True) or TiffPage (False)."""
         return self._tiffpage == TiffFrame
 
     @useframes.setter
@@ -10065,7 +10111,7 @@ class TiffPages(Sequence[TiffPage | TiffFrame]):
 
     @property
     def keyframe(self) -> TiffPage | None:
-        """TiffPage used as keyframe for new TiffFrames."""
+        """TiffPage used as keyframe for new TiffFrames, if any."""
         return self._keyframe
 
     def set_keyframe(self, index: int, /) -> None:
@@ -10107,7 +10153,7 @@ class TiffPages(Sequence[TiffPage | TiffFrame]):
 
     @property
     def next_page_offset(self) -> int | None:
-        """File position where next IFD offset can be stored."""
+        """File position where next IFD offset can be stored, if any."""
         if not self._indexed:
             self._seek(-1)
         return self._nextpageoffset
@@ -10151,9 +10197,12 @@ class TiffPages(Sequence[TiffPage | TiffFrame]):
                 may be shared between multiple pages.
 
         Raises:
-            PermissionError: File is not writable for erasing.
-            ValueError: Called on a SubIFD chain.
-            IndexError: An index is out of range.
+            PermissionError:
+                File is not writable for erasing.
+            ValueError:
+                Called on a SubIFD chain.
+            IndexError:
+                An index is out of range.
 
         """
         if self.parent is None:
@@ -10363,7 +10412,7 @@ class TiffPages(Sequence[TiffPage | TiffFrame]):
                 Index of requested page in IFD chain.
             default:
                 Page or frame to return if key is out of bounds.
-                By default, an IndexError is raised if key is out of bounds.
+                By default, raise IndexError if key is out of bounds.
             validate:
                 If non-zero, raise RuntimeError if value does not match hash
                 of TiffPage or TiffFrame.
@@ -10757,6 +10806,7 @@ class TiffPages(Sequence[TiffPage | TiffFrame]):
             self._seek(-1)
         return len(self._offsets)
 
+    @override
     def __repr__(self) -> str:
         return f'<tifffile.TiffPages @{self._offset}>'
 
@@ -10852,17 +10902,17 @@ class TiffTag:
                 TiffFile instance tag is read from.
             offset:
                 Position of tag structure in file.
-                The default is the position of the file handle.
+                Defaults to the position of the file handle.
             header:
                 Tag structure as bytes.
-                The default is read from the file.
+                By default, read tag structure from the file.
             validate:
                 Raise TiffFileError if data type or value offset are invalid.
 
         Raises:
             TiffFileError:
-                Data type or value offset are invalid and ``validate`` is
-                ``True``.
+                Data type or value offset are invalid
+                and ``validate`` is ``True``.
 
         """
         tiff = parent.tiff
@@ -11177,17 +11227,17 @@ class TiffTag:
                 Must be compatible with the ``struct.pack`` formats
                 corresponding to the tag's data type.
             dtype:
-                New tag data type. By default, the data type is not changed.
+                New tag data type. By default, do not change the data type.
             erase:
                 Overwrite previous tag value in file with zeros.
 
         Raises:
             struct.error:
-                Value is not compatible with dtype or new offset exceeds
-                TIFF size limit.
+                Value is not compatible with ``dtype``.
+                New offset exceeds TIFF size limit.
             ValueError:
-                Invalid value or dtype, or old integer value in NDPI files
-                exceeds 32-bit range.
+                Invalid ``value`` or ``dtype``.
+                Old integer value in NDPI files exceeds 32-bit range.
 
         """
         if self.offset < 8 or self.valueoffset < 8:
@@ -11390,7 +11440,7 @@ class TiffTag:
         """
         if self.code != 258 or self.count != 2:
             return
-        # TODO: test this case; need example file
+        # TODO: test this case, need example file
         logger().warning(f'{self!r} correcting LSM bitspersample tag')
         value = struct.pack('<HH', *self.value)
         self.valueoffset = struct.unpack('<I', value)[0]
@@ -11399,12 +11449,14 @@ class TiffTag:
             fh.seek(self.valueoffset)
             self.value = struct.unpack('<HH', fh.read(4))
 
+    @override
     def __repr__(self) -> str:
         name = '|'.join(TIFF.TAGS.getall(self.code, []))
         if name:
             name = ' ' + name
         return f'<tifffile.TiffTag {self.code}{name} @{self.offset}>'
 
+    @override
     def __str__(self) -> str:
         return self._str()
 
@@ -11465,7 +11517,7 @@ class TiffTags:
     - values are instances of :py:class:`TiffTag`.
     - keys are :py:attr:`TiffTag.code` (int).
     - multiple values can be stored per key.
-    - can be indexed by :py:attr:`TiffTag.name`` (``str``), slower than by key.
+    - can be indexed by :py:attr:`TiffTag.name` (``str``), slower than by key.
     - ``iter()`` returns values instead of keys.
     - ``values()`` and ``items()`` contain all values sorted by offset.
     - ``len()`` returns number of all values.
@@ -11478,11 +11530,11 @@ class TiffTags:
 
     # total number of tags across all dicts in _list
     _count: int
-    # first dict in _list; fast-path for unique codes
+    # first dict in _list: fast-path for unique codes
     _dict: dict[int, TiffTag]
-    # one dict per "slot"; _list[i] holds the (i+1)-th tag for each code
+    # one dict per "slot": _list[i] holds the (i+1)-th tag for each code
     _list: list[dict[int, TiffTag]]
-    # cached flat list of all tags sorted by file offset; None when invalid
+    # cached flat list of all tags sorted by file offset: None when invalid
     _sorted: list[TiffTag] | None
 
     def __init__(self) -> None:
@@ -11536,8 +11588,8 @@ class TiffTags:
                 Another value to return if specified tag is corrupted or
                 not found.
             index:
-                Specifies tag in case of multiple tags with identical code.
-                The default is the first tag.
+                Index of tag among multiple tags with identical code.
+                Defaults to the first tag.
 
         """
         tag = self.get(key, default=None, index=index)
@@ -11561,11 +11613,11 @@ class TiffTags:
             key:
                 Code or name of tag to return.
             default:
-                Another tag to return if specified tag is corrupted or
-                not found.
+                Another tag to return if specified tag is corrupted
+                or not found.
             index:
-                Specifies tag in case of multiple tags with identical code.
-                The default is the first tag.
+                Index of tag among multiple tags with identical code.
+                Defaults to the first tag.
 
         """
         if index is None:
@@ -11667,7 +11719,7 @@ class TiffTags:
         return
 
     def __contains__(self, item: object, /) -> bool:
-        """Return if tag is in map."""
+        """Return whether tag is in map."""
         if item in self._dict:
             return True
         if not isinstance(item, str):
@@ -11682,9 +11734,11 @@ class TiffTags:
         """Return number of tags."""
         return self._count
 
+    @override
     def __repr__(self) -> str:
         return f'<tifffile.TiffTags @0x{id(self):016X}>'
 
+    @override
     def __str__(self) -> str:
         return self._str()
 
@@ -11715,7 +11769,8 @@ class TiffTagRegistry:
     37387 and 41483 are both named FlashEnergy.
 
     Parameters:
-        arg: Mapping of codes to names.
+        arg:
+            Mapping of codes to names.
 
     Examples:
         >>> tags = TiffTagRegistry([(34853, 'GPSTag'), (34853, 'OlympusSIS2')])
@@ -11756,7 +11811,8 @@ class TiffTagRegistry:
         """Add mapping of codes to names to registry.
 
         Parameters:
-            arg: Mapping of codes to names.
+            arg:
+                Mapping of codes to names.
 
         """
         if isinstance(arg, TiffTagRegistry):
@@ -11782,7 +11838,7 @@ class TiffTagRegistry:
             # this slot already uses code or name for a different pair
             # try the next slot
         else:
-            # no existing slot can hold this pair; create a new one
+            # no existing slot can hold this pair, create a new one
             self._list.append({code: name, name: code})
 
     def items(self) -> list[tuple[int, str]]:
@@ -11810,8 +11866,10 @@ class TiffTagRegistry:
         """Return first code or name if exists, else default.
 
         Parameters:
-            key: tag code or name to lookup.
-            default: value to return if key is not found.
+            key:
+                Tag code or name to lookup.
+            default:
+                Value to return if ``key`` is not found.
 
         """
         for d in self._list:
@@ -11841,8 +11899,10 @@ class TiffTagRegistry:
         """Return list of all codes or names if exists, else default.
 
         Parameters:
-            key: tag code or name to lookup.
-            default: value to return if key is not found.
+            key:
+                Tag code or name to lookup.
+            default:
+                Value to return if ``key`` is not found.
 
         """
         result = [d[key] for d in self._list if key in d]
@@ -11876,7 +11936,7 @@ class TiffTagRegistry:
         self._list = [self._dict] + [d for d in self._list[1:] if d]
 
     def __contains__(self, item: int | str, /) -> bool:
-        """Return if code or name is in registry."""
+        """Return whether code or name is in registry."""
         return any(item in d for d in self._list)
 
     def __iter__(self) -> Iterator[tuple[int, str]]:
@@ -11890,9 +11950,11 @@ class TiffTagRegistry:
             size += len(d)
         return size // 2
 
+    @override
     def __repr__(self) -> str:
         return f'<tifffile.TiffTagRegistry @0x{id(self):016X}>'
 
+    @override
     def __str__(self) -> str:
         return 'TiffTagRegistry((\n  {}\n))'.format(
             ',\n  '.join(f'({code}, {name!r})' for code, name in self.items())
@@ -11914,7 +11976,7 @@ class TiffPageSeries(Sequence[TiffPage | TiffFrame | None]):
 
     Parameters:
         pages:
-            List of TiffPage, TiffFrame, or ``None``.
+            Sequence of TiffPage, TiffFrame, or ``None``.
             The file handles of TiffPages or TiffFrames may not be open.
         shape:
             Shape of image array in series.
@@ -11936,7 +11998,7 @@ class TiffPageSeries(Sequence[TiffPage | TiffFrame | None]):
         name:
             Name of series.
         kind:
-            Nature of series, such as, 'ome' or 'imagej'.
+            Nature of series, such as, ``'ome'`` or ``'imagej'``.
         truncated:
             Series is truncated, for example, ImageJ hyperstack > 4 GB.
         multifile:
@@ -12077,7 +12139,7 @@ class TiffPageSeries(Sequence[TiffPage | TiffFrame | None]):
 
     @cached_property
     def dataoffset(self) -> int | None:
-        """Offset to contiguous image data in file."""
+        """Offset to contiguous image data in file, if any."""
         if not self._pages:
             return None
         pos = 0
@@ -12146,7 +12208,7 @@ class TiffPageSeries(Sequence[TiffPage | TiffFrame | None]):
 
     @cached_property
     def mpp(self) -> tuple[float, float] | None:
-        """Pixel spacing in micrometer as (x, y), or None if unavailable."""
+        """Pixel spacing in micrometers as (x, y), if any."""
         # derive from coord_scales where units are micrometer
         scales = self.coord_scales
         units = self.coord_units
@@ -12282,7 +12344,7 @@ class TiffPageSeries(Sequence[TiffPage | TiffFrame | None]):
 
     @cached_property
     def attrs(self) -> dict[str, Any]:
-        """Metadata dictionary for series."""
+        """Selected metadata."""
         result: dict[str, Any] = {
             key: value
             for key, value in self.keyframe.attrs.items()
@@ -12303,14 +12365,14 @@ class TiffPageSeries(Sequence[TiffPage | TiffFrame | None]):
     def asarray(
         self, *, level: int | None = None, **kwargs: Any
     ) -> NDArray[Any]:
-        """Return images from series of pages as NumPy array.
+        """Return image data as NumPy array.
 
         Parameters:
             level:
                 Pyramid level to return.
-                By default, the base level is returned.
+                By default, return the base level.
             **kwargs:
-                Additional arguments passed to :py:meth:`TiffFile.asarray`.
+                Passed to :py:meth:`TiffFile.asarray`.
 
         """
         if self.parent is None:
@@ -12330,22 +12392,22 @@ class TiffPageSeries(Sequence[TiffPage | TiffFrame | None]):
         squeeze: bool | None = None,
         **kwargs: Any,
     ) -> DataArray:
-        """Return image data from series of pages as xarray DataArray.
+        """Return image data and selected metadata as xarray DataArray.
 
         Parameters:
             level:
                 Pyramid level to return.
-                By default, the base level is returned.
+                By default, return the base level.
             squeeze:
                 Remove length-1 dimensions from image array, except X and Y.
-                If ``None`` (default), squeeze except for ``'shaped'`` series.
+                If ``None`` (default), squeeze except for "shaped" series.
                 If ``True``, always squeeze.
                 If ``False``, do not squeeze.
-            **kwargs: Passed to :py:meth:`asarray`.
+            **kwargs:
+                Passed to :py:meth:`asarray`.
 
         Returns:
-            :
-                Image data with coordinates, dimensions, and attributes.
+            Image data with coordinates, dimensions, and attributes.
 
         """
         from xarray import DataArray
@@ -12394,14 +12456,14 @@ class TiffPageSeries(Sequence[TiffPage | TiffFrame | None]):
         Parameters:
             level:
                 Pyramid level to return.
-                By default, a multi-resolution store is returned.
+                By default, return a multi-resolution store.
             squeeze:
                 Remove length-1 dimensions from image array, except X and Y.
-                If ``None`` (default), squeeze except for ``'shaped'`` series.
+                If ``None`` (default), squeeze except for "shaped" series.
                 If ``True``, always squeeze.
                 If ``False``, do not squeeze.
             **kwargs:
-                Additional arguments passed to :py:class:`ZarrTiffStore`.
+                Passed to :py:class:`ZarrTiffStore`.
 
         """
         if self.parent is None:
@@ -12421,7 +12483,7 @@ class TiffPageSeries(Sequence[TiffPage | TiffFrame | None]):
     # TODO: @deprecated('Use series directly')
     @property
     def pages(self) -> TiffPageSeries:
-        """Return self for backwards compatibility.
+        """Self for backwards compatibility.
 
         .. deprecated::
             Access the series directly instead of via ``series.pages``.
@@ -12491,9 +12553,11 @@ class TiffPageSeries(Sequence[TiffPage | TiffFrame | None]):
         """Return number of pages in series."""
         return self._len
 
+    @override
     def __repr__(self) -> str:
         return f'<tifffile.TiffPageSeries {self._index} {self.kind}>'
 
+    @override
     def __str__(self) -> str:
         s = '  '.join(
             s
@@ -12520,18 +12584,18 @@ class TiffSeries(Sequence[TiffPageSeries]):
     Returned by :py:attr:`TiffFile.series`.
 
     Items can be accessed by index or iterated over.
-    A new ``TiffSeries`` with different kind and squeeze settings is returned
+    Return a new TiffSeries with different kind and squeeze settings
     by calling the instance.
 
     Parameters:
         parent:
             TiffFile instance series belongs to.
         kind:
-            Filter series by kind, such as 'ome' or 'imagej'.
-            If ``None``, the default series are returned.
+            Filter series by kind, such as ``'ome'`` or ``'imagej'``.
+            If ``None``, return the default series.
         squeeze:
             Remove length-1 dimensions from series shapes, except X and Y.
-            If ``None`` (default), squeeze except for ``'shaped'`` series.
+            If ``None`` (default), squeeze except for "shaped" series.
             If ``True``, always squeeze.
             If ``False``, do not squeeze.
 
@@ -12574,11 +12638,11 @@ class TiffSeries(Sequence[TiffPageSeries]):
 
         Parameters:
             kind:
-                Filter series by kind, such as 'ome' or 'imagej'.
-                If ``None``, the default series are returned.
+                Filter series by kind, such as ``'ome'`` or ``'imagej'``.
+                If ``None``, return the default series.
             squeeze:
                 Remove length-1 dimensions from series shapes, except X and Y.
-                If ``None`` (default), squeeze except for ``'shaped'`` series.
+                If ``None`` (default), squeeze except for "shaped" series.
                 If ``True``, always squeeze.
                 If ``False``, do not squeeze.
 
@@ -12587,7 +12651,7 @@ class TiffSeries(Sequence[TiffPageSeries]):
 
     @property
     def _series(self) -> list[TiffPageSeries]:
-        """Return list of TiffPageSeries, computing if necessary."""
+        """List of TiffPageSeries, computed if necessary."""
         return self._parent._get_series(self._kind, squeeze=self._squeeze)
 
     @overload
@@ -12629,9 +12693,11 @@ class TiffSeries(Sequence[TiffPageSeries]):
         """Return True if any series exist."""
         return len(self._series) > 0
 
+    @override
     def __repr__(self) -> str:
         return f'<tifffile.TiffSeries [{len(self)}]>'
 
+    @override
     def __str__(self) -> str:
         return '\n'.join(f'  {s}' for s in self)
 
@@ -12644,22 +12710,22 @@ class FileSequence(Sequence[str]):
             Function to read image array from single file.
         files:
             Glob file name pattern or sequence of file names.
-            If ``None``, use '\*'.
+            If ``None``, use ``'*'``.
             All files must contain array data of same shape and dtype.
             Binary streams are not supported.
         container:
             Name or open instance of ZIP file in which files are stored.
         sort:
             Function to sort file names if ``files`` is a pattern.
-            The default is :py:func:`natural_sorted`.
+            Defaults to :py:func:`natural_sorted`.
             If ``False``, disable sorting.
         parse:
             Function to parse sequence of sorted file names to dims, shape,
             chunk indices, and filtered file names.
-            The default is :py:func:`parse_filenames`` if ``kwargs`
+            Defaults to :py:func:`parse_filenames` if ``kwargs``
             contains ``'pattern'``.
         **kwargs:
-            Additional arguments passed to ``parse`` function.
+            Arguments passed to ``parse`` function.
 
     Examples:
         >>> filenames = ['temp_C001T002.tif', 'temp_C001T001.tif']
@@ -12827,7 +12893,7 @@ class FileSequence(Sequence[str]):
         out: OutputType = None,
         **kwargs: Any,
     ) -> NDArray[Any]:
-        """Return images from files as NumPy array.
+        """Return image data as NumPy array.
 
         Parameters:
             imreadargs:
@@ -12835,41 +12901,39 @@ class FileSequence(Sequence[str]):
             chunkshape:
                 Shape of chunk in each file.
                 Must match ``FileSequence.imread(file, **imreadargs).shape``.
-                By default, this is determined by reading the first file.
+                By default, determine this by reading the first file.
             chunkdtype:
                 Data type of chunk in each file.
                 Must match ``FileSequence.imread(file, **imreadargs).dtype``.
-                By default, this is determined by reading the first file.
+                By default, determine this by reading the first file.
             axestiled:
                 Axes to be tiled.
                 Map stacked sequence axis to chunk axis.
             ioworkers:
                 Maximum number of threads to execute
                 :py:attr:`FileSequence.imread` asynchronously.
-                If *0*, use up to :py:attr:`_TIFF.MAXIOWORKERS` threads.
+                If ``0``, use up to :py:attr:`_TIFF.MAXIOWORKERS` threads.
                 Using threads can significantly improve runtime when reading
                 many small files from a network share.
-                If enabled, internal threading for the ``imread`` function
-                should be disabled.
+                If enabled, internal threading for the :py:func:`imread`
+                function should be disabled.
             out_inplace:
                 Decode directly into output array without intermediate copy.
                 Not all :py:attr:`FileSequence.imread` functions support this,
                 especially in non-contiguous cases.
             out:
-                Output array, *'memmap'*, or file for image data.
-                By default, create a new array.
-                If a *numpy.ndarray*, a writable array to which the images
-                are copied.
-                If *'memmap'*, create a memory-mapped array in a temporary
-                file.
-                If a *string* or *open file*, the file used to create a
-                memory-mapped array.
+                Destination for image data.
+                By default, create a new NumPy array.
+                To write into an existing array, pass a writable, initialized
+                NumPy array of compatible shape and dtype.
+                Other options are described in :py:func:`create_output`.
             **kwargs:
-                Deprecated: Arguments passed to :py:attr:`FileSequence.imread`
+                Deprecated. Arguments passed to :py:attr:`FileSequence.imread`
                 in addition to ``imreadargs``.
 
         Raises:
-            IndexError, ValueError: Array shapes do not match.
+            IndexError, ValueError:
+                Array shapes do not match.
 
         """
         # if kwargs:
@@ -12982,7 +13046,8 @@ class FileSequence(Sequence[str]):
         """Return images from files as Zarr store.
 
         Parameters:
-            **kwargs: Arguments passed to :py:class:`ZarrFileSequenceStore`.
+            **kwargs:
+                Passed to :py:class:`ZarrFileSequenceStore`.
 
         """
         from .zarr import ZarrFileSequenceStore
@@ -13006,8 +13071,8 @@ class FileSequence(Sequence[str]):
     def _imreadargs(self, kwargs: dict[str, Any], /) -> dict[str, Any]:
         """Return imread arguments with codec mapped to imagecodec if needed.
 
-        If imread has an imagecodec parameter, `codec` selects the
-        imagecodecs codec unless `imagecodec` is also specified.
+        If imread has an imagecodec parameter, ``codec`` selects the
+        imagecodecs codec unless ``imagecodec`` is also specified.
 
         """
         if (
@@ -13062,9 +13127,11 @@ class FileSequence(Sequence[str]):
     ) -> None:
         self.close()
 
+    @override
     def __repr__(self) -> str:
         return f'<tifffile.FileSequence @0x{id(self):016X}>'
 
+    @override
     def __str__(self) -> str:
         file = str(self._container) if self._container else self._files[0]
         file = os.path.split(file)[-1]
@@ -13085,7 +13152,7 @@ class TiffSequence(FileSequence):
     r"""Sequence of TIFF files containing compatible array data.
 
     Same as :py:class:`FileSequence` with the :py:func:`imread` function,
-    ``'\*.tif'`` glob pattern, and ``out_inplace`` enabled by default.
+    ``'*.tif'`` glob pattern, and ``out_inplace`` enabled by default.
 
     """
 
@@ -13118,8 +13185,9 @@ class TiledSequence:
         chunkshape:
             Shape of chunks.
         axestiled:
-            Axes to be tiled. Map stacked sequence axis
-            to chunk axis. By default, the sequence is not tiled.
+            Axes to be tiled.
+            Map stacked sequence axis to chunk axis.
+            By default, do not tile the sequence.
         axes:
             Character codes for dimensions in stackshape and chunkshape.
 
@@ -13147,8 +13215,7 @@ class TiledSequence:
     )
 
     chunks: tuple[int, ...]
-    """Shape of chunks in tiled sequence."""
-    # with same number of dimensions as shape
+    """Shape of chunks in tiled sequence (same length as shape)."""
 
     shape: tuple[int, ...]
     """Shape of tiled sequence including chunks."""
@@ -13280,7 +13347,8 @@ class TiledSequence:
         """Return iterator over chunk indices of tiled sequence.
 
         Parameters:
-            indices: Indices of chunks in stacked sequence.
+            indices:
+                Indices of chunks in stacked sequence.
 
         """
         chunkindex = [0] * self._chunkdims
@@ -13341,6 +13409,7 @@ class TiledSequence:
         """Sequence is tiled."""
         return bool(self._axestiled)
 
+    @override
     def __repr__(self) -> str:
         return (
             f'<tifffile.TiledSequence shape={self.shape} chunks={self.chunks}>'
@@ -13367,16 +13436,18 @@ class FileHandle:
             File name or seekable binary stream, such as open file,
             BytesIO, or fsspec OpenFile.
         mode:
-            File open mode if ``file`` is file name.
-            The default is 'rb'. Files are always opened in binary mode.
+            File open mode if ``file`` is a file name.
+            By default, open file for reading.
+            Files are always opened in binary mode.
+            Ignored for streams and other file objects.
         name:
             Name of file if ``file`` is binary stream.
         offset:
             Start position of embedded file.
-            The default is the current file position.
+            Defaults to the current file position.
         size:
             Size of embedded file.
-            The default is the number of bytes from ``offset`` to
+            Defaults to the number of bytes from ``offset`` to
             the end of the file.
 
     """
@@ -13610,7 +13681,8 @@ class FileHandle:
         """Read bytes from file into buffer and return number of bytes read.
 
         Parameters:
-            buffer: Buffer to read into.
+            buffer:
+                Buffer to read into.
 
         """
         assert self._fh is not None
@@ -13620,7 +13692,8 @@ class FileHandle:
         """Write bytes to file and return number of bytes written.
 
         Parameters:
-            buffer: Bytes to write to file.
+            buffer:
+                Bytes to write to file.
 
         """
         assert self._fh is not None
@@ -13651,9 +13724,9 @@ class FileHandle:
             offset:
                 Start position of array-data in file.
             mode:
-                File is opened in this mode. The default is read-only.
+                File is opened in this mode. Defaults to read-only.
             order:
-                Order of ndarray memory layout. The default is 'C'.
+                Order of ndarray memory layout. Defaults to ``'C'``.
 
         """
         if not self.is_file:
@@ -13683,11 +13756,12 @@ class FileHandle:
             dtype:
                 Data type of array to read.
             count:
-                Number of items to read. By default, all items are read.
+                Number of items to read. By default, read all items.
             offset:
                 Start position of array-data in file.
             out:
-                NumPy array to read into. By default, a new array is created.
+                NumPy array to read into.
+                By default, create a new NumPy array.
 
         """
         dtype = numpy.dtype(dtype)
@@ -13786,7 +13860,8 @@ class FileHandle:
         The file position must be at the end of the file.
 
         Parameters:
-            size: Number of null-bytes to write to file.
+            size:
+                Number of null-bytes to write to file.
 
         """
         if size < 1:
@@ -13805,7 +13880,10 @@ class FileHandle:
         """Write NumPy array to file in C contiguous order.
 
         Parameters:
-            data: Array to write to file.
+            data:
+                Array to write to file.
+            dtype:
+                Data type to write to file.
 
         """
         assert self._fh is not None
@@ -13852,17 +13930,17 @@ class FileHandle:
                 Byte counts of segments to read from file.
             indices:
                 Indices of segments in image.
-                The default is ``range(length)``.
+                Defaults to ``range(length)``.
             length:
                 Number of segments to read from file.
-                By default, ``len(offsets)``.
+                Defaults to ``len(offsets)``.
             sort:
                 Read segments from file in order of their offsets.
             lock:
                 Reentrant lock to synchronize seeks and reads.
             buffersize:
                 Approximate number of bytes to read from file in one pass.
-                The default is :py:attr:`_TIFF.BUFFERSIZE`.
+                Defaults to :py:attr:`_TIFF.BUFFERSIZE`.
             flat:
                 Return iterator over individual (segment, index) tuples.
                 If ``False``, return an iterator over a list of
@@ -14032,9 +14110,11 @@ class FileHandle:
     #         )
     #     return getattr(self._fh, name)
 
+    @override
     def __repr__(self) -> str:
         return f'<tifffile.FileHandle {snipstr(self._name, 32)!r}>'
 
+    @override
     def __str__(self) -> str:
         return '\n '.join(
             (
@@ -14115,8 +14195,10 @@ class FileCache:
     """Keep FileHandles open.
 
     Parameters:
-        size: Maximum number of files to keep open. The default is 8.
-        lock: Reentrant lock to synchronize reads and writes.
+        size:
+            Maximum number of files to keep open. Defaults to ``8``.
+        lock:
+            Reentrant lock to synchronize reads and writes.
 
     """
 
@@ -14285,6 +14367,7 @@ class FileCache:
         """Return number of tracked file handles."""
         return len(self.files)
 
+    @override
     def __repr__(self) -> str:
         return f'<tifffile.FileCache @0x{id(self):016X}>'
 
@@ -14462,7 +14545,7 @@ class StoredShape(Sequence[int]):
 
     @property
     def planarconfig(self) -> int | None:
-        """Value of PlanarConfiguration tag."""
+        """Value of PlanarConfiguration tag, if any."""
         if self.separate_samples > 1:
             return 2  # PLANARCONFIG.SEPARATE
         if self.contig_samples > 1:
@@ -14483,12 +14566,15 @@ class StoredShape(Sequence[int]):
     def __getitem__(self, key: int | slice, /) -> int | tuple[int, ...]:
         return self.shape[key]
 
+    @override
     def __hash__(self) -> int:
         return hash(self.shape)
 
+    @override
     def __eq__(self, other: object, /) -> bool:
         return isinstance(other, StoredShape) and self.shape == other.shape
 
+    @override
     def __repr__(self) -> str:
         return (
             '<StoredShape('
@@ -14514,7 +14600,7 @@ class Timer:
             End of print statement.
         started:
             Value of performance counter when started.
-            The default is the current performance counter.
+            Defaults to the current performance counter.
 
     Examples:
         >>> import time
@@ -14561,8 +14647,10 @@ class Timer:
         """Return duration of timer since start.
 
         Parameters:
-            message: Message to print.
-            end: End of print statement.
+            message:
+                Message to print.
+            end:
+                End of print statement.
 
         """
         self.stopped = time.perf_counter()
@@ -14577,8 +14665,10 @@ class Timer:
         """Print duration from timer start till last stop or now.
 
         Parameters:
-            message: Message to print.
-            end: End of print statement.
+            message:
+                Message to print.
+            end:
+                 End of print statement.
 
         """
         msg = str(self)
@@ -14591,6 +14681,7 @@ class Timer:
         """Return value of performance counter."""
         return time.perf_counter()
 
+    @override
     def __str__(self) -> str:
         """Return duration from timer start till last stop or now."""
         if self.duration <= 0.0:
@@ -14606,6 +14697,7 @@ class Timer:
             i += 1
         return f'{s[i:]} s'
 
+    @override
     def __repr__(self) -> str:
         return f'Timer(started={self.started})'
 
@@ -14637,7 +14729,7 @@ class OmeXml:
 
             Creator:
                 Name of creating application.
-                The default is 'tifffile.py and version'.
+                Defaults to ``'tifffile.py {__version__}'``.
             UUID:
                 Unique identifier.
             Experimenter:
@@ -14773,12 +14865,14 @@ class OmeXml:
                 contig_samples).
             axes:
                 Character codes for dimensions in ``shape``.
-                By default, ``axes`` is determined from the DimensionOrder
-                metadata attribute or matched to the ``shape`` in reverse order
+                By default, determine ``axes`` from the DimensionOrder
+                metadata attribute or match them to the ``shape`` in reverse
+                order
                 of TZC(S)YX(S) based on ``storedshape``.
-                The following codes are supported: 'S' sample, 'X' width,
-                'Y' length, 'Z' depth, 'C' channel, 'T' time, 'A' angle,
-                'P' phase, 'R' tile, 'H' lifetime, 'E' lambda, 'Q' other.
+                The following codes are supported:
+                ``'S'`` sample, ``'X'`` width, ``'Y'`` length, ``'Z'`` depth,
+                ``'C'`` channel, ``'T'`` time, ``'A'`` angle, ``'P'`` phase,
+                ``'R'`` tile, ``'H'`` lifetime, ``'E'`` lambda, ``'Q'`` other.
             **metadata:
                 Additional OME-XML attributes or elements to be stored.
 
@@ -14806,7 +14900,8 @@ class OmeXml:
                     PinholeSize, PinholeSizeUnit, PockelCellSetting.
 
         Raises:
-            OmeXmlError: Image format not supported.
+            OmeXmlError:
+                Image format not supported.
 
         """
         index = len(self.images)
@@ -15004,7 +15099,8 @@ class OmeXml:
         """Return OME-XML string.
 
         Parameters:
-            declaration: Include XML declaration.
+            declaration:
+                Include XML declaration.
 
         """
         projects = ''.join(self.projects)
@@ -15029,9 +15125,11 @@ class OmeXml:
             annotations=annotations,
         )
 
+    @override
     def __repr__(self) -> str:
         return f'<tifffile.OmeXml @0x{id(self):016X}>'
 
+    @override
     def __str__(self) -> str:
         """Return OME-XML string."""
         xml = self.tostring()
@@ -15138,8 +15236,10 @@ class OmeXml:
         """Return resolved axes string and samples count.
 
         Raises:
-            OmeXmlError: Axes are not supported.
-            ValueError: Axes do not match shape or stored shape.
+            OmeXmlError:
+                Axes are not supported.
+            ValueError:
+                Axes do not match shape or stored shape.
 
         """
         _planecount, separate, _depth, length, width, contig = storedshape
@@ -15244,7 +15344,8 @@ class OmeXml:
         are present.
 
         Raises:
-            OmeXmlError: More than 3 modulo dimensions.
+            OmeXmlError:
+                More than 3 modulo dimensions.
 
         """
         if not any(ax in 'APRHEQ' for ax in hiaxes):
@@ -15636,15 +15737,14 @@ class OmeXml:
         *,
         assert_: bool = True,
     ) -> bool | None:
-        r"""Return if OME-XML is valid according to XMLSchema.
+        r"""Return whether OME-XML is valid according to XMLSchema.
 
         Parameters:
             omexml:
                 OME-XML string to validate.
             omexsd:
                 Content of OME-XSD schema to validate against.
-                By default, the 2016-06 OME XMLSchema is downloaded on first
-                run.
+                By default, download the 2016-06 OME XMLSchema on first run.
             assert\_:
                 Raise AssertionError if validation fails.
 
@@ -15714,7 +15814,8 @@ class CompressionCodec(Mapping[int, Callable[..., object]]):
     """Map :py:class:`COMPRESSION` value to encode or decode function.
 
     Parameters:
-        encode: Return encode functions if ``True``, else decode functions.
+        encode:
+            Return encode functions if ``True``, else decode functions.
 
     """
 
@@ -15730,8 +15831,9 @@ class CompressionCodec(Mapping[int, Callable[..., object]]):
         """Return encode or decode function for COMPRESSION value.
 
         Raises:
-            KeyError: COMPRESSION value is not supported or requires
-                missing 'imagecodecs' package.
+            KeyError:
+                COMPRESSION value is not supported or requires missing
+                :py:mod:`imagecodecs` package.
 
         """
         if key in self._codecs:
@@ -15915,7 +16017,8 @@ class PredictorCodec(Mapping[int, Callable[..., object]]):
     """Map :py:class:`PREDICTOR` value to encode or decode function.
 
     Parameters:
-        encode: Return encode functions if ``True``, else decode functions.
+        encode:
+            Return encode functions if ``True``, else decode functions.
 
     """
 
@@ -15931,8 +16034,9 @@ class PredictorCodec(Mapping[int, Callable[..., object]]):
         """Return encode or decode function for PREDICTOR value.
 
         Raises:
-            KeyError: PREDICTOR value is not supported or requires
-                missing 'imagecodecs' package.
+            KeyError:
+                PREDICTOR value is not supported or requires
+                missing :py:mod:`imagecodecs` package.
 
         """
         if key in self._codecs:
@@ -16134,13 +16238,13 @@ class COMPRESSION(enum.IntEnum):
     DCS = 32947
     APERIO_JP2000_YCBC = 33003  # Matrox libraries
     """JPEG 2000 YCbCr (Leica Aperio)."""
-    JPEG_2000_LOSSY = 33004  # conflicts with Aperio JPEG/YCC; issue #329
+    JPEG_2000_LOSSY = 33004  # conflicts with Aperio JPEG/YCC, issue #329
     """Lossy JPEG 2000 (Bio-Formats)."""
     APERIO_JP2000_RGB = 33005  # Kakadu libraries
     """JPEG 2000 RGB (Leica Aperio)."""
-    ALT_JPEG = 33007  # conflicts with Aperio raw YCbCr 422; issue #329
+    ALT_JPEG = 33007  # conflicts with Aperio raw YCbCr 422, issue #329
     """JPEG (Bio-Formats)."""
-    # APERIO_YCBCR = 33007  # conflicts with Bio-Formats ALT_JPEG; issue #329
+    # APERIO_YCBCR = 33007  # conflicts with Bio-Formats ALT_JPEG, issue #329
     # """YCbCr 422 (Leica Aperio)."""
     # PANASONIC_RAW1 = 34316
     # PANASONIC_RAW2 = 34826
@@ -16187,6 +16291,7 @@ class COMPRESSION(enum.IntEnum):
     # PENTAX_PEF = 65535
     # TODO: what does LEADTOOLS use for ABIC, CMP, CMW, DXF, MRC compression?
 
+    @override
     def __bool__(self) -> bool:
         return self > 1
 
@@ -16210,6 +16315,7 @@ class PREDICTOR(enum.IntEnum):
     FLOATINGPOINTX2 = 34894
     FLOATINGPOINTX4 = 34895
 
+    @override
     def __bool__(self) -> bool:
         return self > 1
 
@@ -16319,7 +16425,7 @@ class ORIENTATION(enum.IntEnum):
 class PLANARCONFIG(enum.IntEnum):
     """Values of PlanarConfiguration tag.
 
-    Specifies how components of each pixel are stored.
+    How components of each pixel are stored.
 
     """
 
@@ -16347,6 +16453,7 @@ class RESUNIT(enum.IntEnum):
     MICROMETER = 5
     """Micrometer (DNG)."""
 
+    @override
     def __bool__(self) -> bool:
         return self > 1
 
@@ -16378,7 +16485,7 @@ class SAMPLEFORMAT(enum.IntEnum):
     INT = 2
     """Signed integer."""
     IEEEFP = 3
-    """IEEE floating-point"""
+    """IEEE floating-point."""
     VOID = 4
     """Undefined."""
     COMPLEXINT = 5
@@ -16390,7 +16497,7 @@ class SAMPLEFORMAT(enum.IntEnum):
 class CHUNKMODE(enum.IntEnum):
     """ZarrStore chunk modes.
 
-    Specifies how to chunk data in Zarr stores.
+    How to chunk data in Zarr stores.
 
     """
 
@@ -16619,7 +16726,7 @@ class _TIFF:
                 (800, 'ImageTitle'),  # GDI+
                 (907, 'SiffCompress'),  # https://github.com/MaimonLab/SiffPy
                 (999, 'USPTO_Miscellaneous'),
-                (4864, 'AndorId'),  # TODO, Andor Technology 4864 - 5030
+                (4864, 'AndorId'),  # TODO: Andor Technology 4864 - 5030
                 # (4866, 'AndorType'),
                 # (4867, 'AndorActive'),
                 # (4868, 'AndorStructureVersion'),
@@ -16892,7 +16999,7 @@ class _TIFF:
                 (36880, 'OffsetTime'),
                 (36881, 'OffsetTimeOriginal'),
                 (36882, 'OffsetTimeDigitized'),
-                # TODO, Pilatus/CHESS/TV6 36864..37120 conflicting with Exif
+                # TODO: Pilatus/CHESS/TV6 36864..37120 conflicting with Exif
                 (36864, 'TVX_Unknown'),
                 (36865, 'TVX_NumExposure'),
                 (36866, 'TVX_NumBackground'),
@@ -17064,7 +17171,7 @@ class _TIFF:
                 (50295, 'MC_TimeStamp'),
                 (50296, 'MC_FrameProperties'),
                 (50341, 'PrintImageMatching'),
-                (50495, 'PCO_RAW'),  # TODO, PCO CamWare
+                (50495, 'PCO_RAW'),  # TODO: PCO CamWare
                 (50547, 'OriginalFileName'),
                 (50560, 'USPTO_OriginalContentType'),  # US Patent Office
                 (50561, 'USPTO_RotationCode'),
@@ -17509,16 +17616,13 @@ class _TIFF:
 
     @cached_property
     def NDPI_TAGS(self) -> TiffTagRegistry:
-        """Registry of private TIFF tags for Hamamatsu NDPI (65420-65500).
-
-        https://nanozoomer.hamamatsu.com/us/en/SDK-API/Our-file-format.html
-
-        """
+        """Registry of private TIFF tags for Hamamatsu NDPI (65420-65500)."""
+        # https://nanozoomer.hamamatsu.com/us/en/SDK-API/Our-file-format.html
         return TiffTagRegistry(
             (
                 (65324, 'OffsetHighBytes'),
                 (65325, 'ByteCountHighBytes'),
-                (65420, 'FileFormat'),  # Version; NDPI version (currently 1)
+                (65420, 'FileFormat'),  # NDPI version (currently 1)
                 (65421, 'Magnification'),  # Lens/Image Type
                 (65422, 'XOffsetFromSlideCenter'),  # Physical X, center (nm)
                 (65423, 'YOffsetFromSlideCenter'),  # Physical Y, center (nm)
@@ -17547,7 +17651,7 @@ class _TIFF:
                 (65446, 'FocusOffset'),
                 (65447, 'BlankLines'),
                 (65448, 'FirmwareVersion'),
-                (65449, 'Comments'),  # Calibration Info; PropertyMap
+                (65449, 'Comments'),  # Calibration Info, PropertyMap
                 (65450, 'LabelObscured'),
                 (65451, 'Wavelength'),
                 (65452, '65452'),
@@ -17679,7 +17783,7 @@ class _TIFF:
 
     @cached_property
     def PHOTOMETRIC_SAMPLES(self) -> dict[int, int]:
-        """Map :py:class:`PHOTOMETRIC` to number of photometric samples."""
+        """Mapping of :py:class:`PHOTOMETRIC` to number of samples."""
         return {
             0: 1,  # MINISWHITE
             1: 1,  # MINISBLACK
@@ -17701,7 +17805,7 @@ class _TIFF:
 
     @cached_property
     def DATA_FORMATS(self) -> dict[int, str]:
-        """Map :py:class:`DATATYPE` to Python struct formats."""
+        """Mapping of :py:class:`DATATYPE` to Python struct formats."""
         return {
             1: '1B',
             2: '1s',
@@ -17725,7 +17829,7 @@ class _TIFF:
 
     @cached_property
     def DATA_DTYPES(self) -> dict[str, int]:
-        """Map NumPy dtype to :py:class:`DATATYPE`."""
+        """Mapping of NumPy dtype to :py:class:`DATATYPE`."""
         return {
             'B': 1,
             's': 2,
@@ -17744,7 +17848,7 @@ class _TIFF:
 
     @cached_property
     def SAMPLE_DTYPES(self) -> dict[tuple[int, int | tuple[int, ...]], str]:
-        """Map :py:class:`SAMPLEFORMAT` and BitsPerSample to NumPy dtype."""
+        """Mapping of :py:class:`SAMPLEFORMAT` and BitsPerSample to dtype."""
         return {
             # UINT
             (1, 1): '?',  # bitmap
@@ -17837,22 +17941,22 @@ class _TIFF:
 
     @cached_property
     def PREDICTORS(self) -> Mapping[int, Callable[..., Any]]:
-        """Map :py:class:`PREDICTOR` value to encode function."""
+        """Mapping of :py:class:`PREDICTOR` value to encode function."""
         return PredictorCodec(encode=True)
 
     @cached_property
     def UNPREDICTORS(self) -> Mapping[int, Callable[..., Any]]:
-        """Map :py:class:`PREDICTOR` value to decode function."""
+        """Mapping of :py:class:`PREDICTOR` value to decode function."""
         return PredictorCodec(encode=False)
 
     @cached_property
     def COMPRESSORS(self) -> Mapping[int, Callable[..., Any]]:
-        """Map :py:class:`COMPRESSION` value to compress function."""
+        """Mapping of :py:class:`COMPRESSION` value to compress function."""
         return CompressionCodec(encode=True)
 
     @cached_property
     def DECOMPRESSORS(self) -> Mapping[int, Callable[..., Any]]:
-        """Map :py:class:`COMPRESSION` value to decompress function."""
+        """Mapping of :py:class:`COMPRESSION` value to decompress function."""
         return CompressionCodec(encode=False)
 
     @cached_property
@@ -17885,7 +17989,7 @@ class _TIFF:
     def SERIES(
         self,
     ) -> dict[str, Callable[[TiffFile], list[TiffPageSeries] | None]]:
-        """Map series kind to series parser function.
+        """Mapping of series kind to series parser function.
 
         The order determines dispatch priority in
         :py:meth:`TiffFile._get_series`.
@@ -17925,26 +18029,26 @@ class _TIFF:
 
     @cached_property
     def AXES_NAMES(self) -> dict[str, str]:
-        """Map axes character codes to dimension names.
+        """Mapping of axes character codes to dimension names.
 
-        - **X : width** (image width)
-        - **Y : height** (image length)
-        - **Z : depth** (image depth)
-        - **S : sample** (color space and extra samples)
-        - **I : sequence** (generic sequence of images, frames, planes, pages)
-        - **T : time** (time series)
-        - **C : channel** (acquisition path or emission wavelength)
-        - **A : angle** (OME)
-        - **P : phase** (OME. In LSM, **P** maps to **position**)
-        - **R : tile** (OME. Region, position, or mosaic)
-        - **H : lifetime** (OME. Histogram)
-        - **E : lambda** (OME. Excitation wavelength)
-        - **Q : other** (OME)
-        - **L : exposure** (FluoView)
-        - **V : event** (FluoView)
-        - **M : mosaic** (LSM 6)
-        - **J : column** (NDTiff)
-        - **K : row** (NDTiff)
+        - ``'X'`` : **width** (image width)
+        - ``'Y'`` : **height** (image length)
+        - ``'Z'`` : **depth** (image depth)
+        - ``'S'`` : **sample** (color space and extra samples)
+        - ``'I'`` : **sequence** (generic sequence of images, frames, pages)
+        - ``'T'`` : **time** (time series)
+        - ``'C'`` : **channel** (acquisition path or emission wavelength)
+        - ``'A'`` : **angle** (OME)
+        - ``'P'`` : **phase** (OME. In LSM, **P** maps to **position**)
+        - ``'R'`` : **tile** (OME. Region, position, or mosaic)
+        - ``'H'`` : **lifetime** (OME. Histogram)
+        - ``'E'`` : **lambda** (OME. Excitation wavelength)
+        - ``'Q'`` : **other** (OME)
+        - ``'L'`` : **exposure** (FluoView)
+        - ``'V'`` : **event** (FluoView)
+        - ``'M'`` : **mosaic** (LSM 6)
+        - ``'J'`` : **column** (NDTiff)
+        - ``'K'`` : **row** (NDTiff)
 
         There is no universal standard for dimension codes or names.
         This mapping mainly follows TIFF, OME-TIFF, ImageJ, LSM, and FluoView
@@ -17975,7 +18079,7 @@ class _TIFF:
 
     @cached_property
     def AXES_CODES(self) -> dict[str, str]:
-        """Map dimension names to axes character codes.
+        """Mapping of dimension names to axes character codes.
 
         Reverse mapping of :py:attr:`AXES_NAMES`.
 
@@ -17999,7 +18103,7 @@ class _TIFF:
 
     @cached_property
     def GEO_CODES(self) -> dict[int, type[enum.IntEnum]]:
-        """Map :py:class:`geodb.GeoKeys` to GeoTIFF codes."""
+        """Mapping of :py:class:`geodb.GeoKeys` to GeoTIFF codes."""
         try:
             from .geodb import GEO_CODES
         except ImportError:
@@ -18338,10 +18442,10 @@ class _TIFF:
             0x10000062: 'Prescan',
             0x10000063: 'ScanDirectionZ',
             # Track
-            0x40000001: 'MultiplexType',  # 0 After Line; 1 After Frame
+            0x40000001: 'MultiplexType',  # 0 After Line, 1 After Frame
             0x40000002: 'MultiplexOrder',
-            0x40000003: 'SamplingMode',  # 0 Sample; 1 Line Avg; 2 Frame Avg
-            0x40000004: 'SamplingMethod',  # 1 Mean; 2 Sum
+            0x40000003: 'SamplingMode',  # 0 Sample, 1 Line Avg, 2 Frame Avg
+            0x40000004: 'SamplingMethod',  # 1 Mean, 2 Sum
             0x40000005: 'SamplingNumber',
             0x40000006: 'Acquire',
             0x40000007: 'SampleObservationTime',
@@ -19039,7 +19143,7 @@ def series_generic(tif: TiffFile, /) -> list[TiffPageSeries] | None:
 
 
 def series_shaped(tif: TiffFile, /) -> list[TiffPageSeries] | None:
-    """Return image series in tifffile 'shaped' formatted file."""
+    """Return image series in tifffile "shaped" formatted file."""
     # TODO: all series need to have JSON metadata for this to succeed
 
     def append(  # noqa: PLR0917
@@ -19122,7 +19226,7 @@ def series_shaped(tif: TiffFile, /) -> list[TiffPageSeries] | None:
         index = 0
         while index < lenpages:
             if isinstance(pages, TiffPages):
-                # new keyframe; start of new series
+                # new keyframe, start of new series
                 pages.set_keyframe(index)
                 keyframe = cast(TiffPage, pages.keyframe)
             else:
@@ -20281,7 +20385,7 @@ def series_imagej(tif: TiffFile, /) -> list[TiffPageSeries] | None:
     zorigin = meta.get('zorigin', 0)
     spacing = meta.get('spacing')
     if isinstance(spacing, int | float) and spacing != 0 and slices > 1:
-        # zorigin is in pixels; physical(z) = (z - zOrigin) * spacing
+        # zorigin is in pixels: physical(z) = (z - zOrigin) * spacing
         spacing = abs(spacing) * scales.get('Z', 1.0)
         z0 = (
             -float(zorigin) * spacing
@@ -20331,7 +20435,7 @@ def series_imagej(tif: TiffFile, /) -> list[TiffPageSeries] | None:
             and all(labels[i] == labels[i % channels] for i in range(images))
         ):
             coords['C'] = numpy.array(labels[:channels])
-    # xorigin/yorigin are in pixels; physical(x) = (x-xOrigin) * pixelWidth
+    # xorigin/yorigin are in pixels: physical(x) = (x-xOrigin) * pixelWidth
     inverty = meta.get('inverty') is True
     if 282 in page.tags:  # XResolution
         xres, yres = page.get_resolution()
@@ -20407,7 +20511,7 @@ def series_nih(tif: TiffFile, /) -> list[TiffPageSeries] | None:
     else:
         unit_str = nih_units.get(units_id)
     if xscale and unit_str:
-        # xscale = pixels per physical unit; coord[i] = i / xscale
+        # xscale = pixels per physical unit: coord[i] = i / xscale
         aspect = float(meta.get('PixelAspectRatio', 1.0)) or 1.0
         # yScale = xScale / PixelAspectRatio,
         # so y_physical = y * aspect / xscale
@@ -20431,7 +20535,7 @@ def series_nih(tif: TiffFile, /) -> list[TiffPageSeries] | None:
     slice_spacing = float(meta.get('SliceSpacing', 0.0))
     if slice_spacing:
         if xscale and unit_str:
-            # SliceSpacing is stored in pixels; convert to physical units
+            # SliceSpacing is stored in pixels: convert to physical units
             scale = SU2UM.get(unit_str.lower())
             attrs['slice_spacing'] = slice_spacing / xscale * (scale or 1.0)
             units['Z'] = 'micrometer' if scale is not None else unit_str
@@ -21403,7 +21507,7 @@ def series_ndtiff(tif: TiffFile, /) -> list[TiffPageSeries] | None:
 
         if filename in keyframes:
             # create virtual frame from index
-            pageindex += 1  # TODO
+            pageindex += 1  # TODO: ?
             keyframe = keyframes[filename]
             page = TiffFrame(
                 keyframe.parent,
@@ -22040,7 +22144,7 @@ def series_svs(tif: TiffFile, /) -> list[TiffPageSeries] | None:
     series.append(baseline)
     series.append(thumbnail)
 
-    # Label, Macro; subfiletype 1, 9
+    # Label, Macro: subfiletype 1, 9
     for _ in range(2):
         if index == len(pages):
             break
@@ -22477,7 +22581,7 @@ def series_bif(tif: TiffFile, /) -> list[TiffPageSeries] | None:
                 )
             )
         elif 'level' not in page.description:
-            # TODO: is this necessary?
+            # TODO: check whether this is needed
             series.append(
                 TiffPageSeries(
                     [page],
@@ -22886,7 +22990,8 @@ def read_tags(
             file.
 
     Raises:
-        TiffFileError: Invalid TIFF structure.
+        TiffFileError:
+            Invalid TIFF structure.
 
     Notes:
         This implementation does not support 64-bit NDPI files.
@@ -23453,7 +23558,7 @@ def read_uic_tag(
             # numpy type
             value = fh.read_array(dtype, 1)[0]
             if value.shape[-1] == 2:
-                # assume fractions; guard against zero denominators
+                # assume fractions, guard against zero denominators
                 # value = value[..., 0] / value[..., 1]
                 denom = value[..., 1].astype(numpy.float64)
                 numer = value[..., 0].astype(numpy.float64)
@@ -23776,7 +23881,7 @@ def read_sis(
         elif tagtype == 10:
             # channel data
             continue
-            # TODO: does not seem to work?
+            # TODO: investigate, does not seem to work
             # (length, _, exptime, emv, _, camname, _, mictype,
             #  ) = struct.unpack('<h22sId4s32s48s32s', fh.read(152))  # 720
             # result['exposuretime'] = exptime
@@ -23957,16 +24062,19 @@ def read_scanimage_metadata(
     and Artist tags of any TIFF page.
 
     Parameters:
-        fh: Binary file handle to read from.
+        fh:
+            Binary file handle to read from.
 
     Returns:
-        :
-            - Non-varying frame data, parsed with :py:func:`matlabstr2py`.
-            - ROI group data, parsed from JSON.
-            - Version of metadata (3 or 4).
+        Tuple of ScanImage metadata.
+
+        - Non-varying frame data, parsed with :py:func:`matlabstr2py`.
+        - ROI group data, parsed from JSON.
+        - Version of metadata (3 or 4).
 
     Raises:
-        ValueError: File does not contain valid ScanImage metadata.
+        ValueError:
+            File does not contain valid ScanImage metadata.
 
     """
     fh.seek(0)
@@ -24001,21 +24109,23 @@ def read_micromanager_metadata(
     structures.
 
     Parameters:
-        fh: Open file handle to Micro-Manager TIFF file.
-        keys: Name of keys to return in result.
+        fh:
+            Open file handle to Micro-Manager TIFF file.
+        keys:
+            Name of keys to return in result.
 
     Returns:
-        Micro-Manager non-TIFF settings, which may contain the following keys:
+        Micro-Manager non-TIFF settings, which may contain the following keys.
 
-        - 'MajorVersion' (str)
-        - 'MinorVersion' (str)
-        - 'Summary' (dict):
-          Specifies the dataset, such as shape, dimensions, and coordinates.
-        - 'IndexMap' (numpy.ndarray):
+        - ``'MajorVersion'`` (str)
+        - ``'MinorVersion'`` (str)
+        - ``'Summary'`` (dict):
+          Dataset description, such as shape, dimensions, and coordinates.
+        - ``'IndexMap'`` (numpy.ndarray):
           (channel, slice, frame, position, ifd_offset) indices of all frames.
-        - 'DisplaySettings' (list[dict]):
+        - ``'DisplaySettings'`` (list[dict]):
           Image display settings such as channel contrast and colors.
-        - 'Comments' (dict):
+        - ``'Comments'`` (dict):
           User comments.
 
     Notes:
@@ -24200,7 +24310,8 @@ def read_ndtiff_index(
     """Return iterator over fields in Micro-Manager NDTiff.index file.
 
     Parameters:
-        file: Path of NDTiff.index file.
+        file:
+            Path of NDTiff.index file.
 
     Yields:
         Fields in NDTiff.index file:
@@ -24320,21 +24431,21 @@ def imagej_metadata_tag(
         metadata:
             May contain the following keys and values:
 
-            'Info' (str):
+            ``'Info'`` (str):
                 Human-readable information as string.
-            'Labels' (Sequence[str]):
+            ``'Labels'`` (Sequence[str]):
                 Human-readable label for each image.
-            'Ranges' (Sequence[float]):
+            ``'Ranges'`` (Sequence[float]):
                 Lower and upper values for each channel.
-            'LUTs' (list[numpy.ndarray[(3, 256), 'uint8']]):
+            ``'LUTs'`` (list[numpy.ndarray[(3, 256), 'uint8']]):
                 Color palettes for each channel.
-            'Plot' (bytes):
+            ``'Plot'`` (bytes):
                 Undocumented ImageJ internal format.
-            'ROI', 'Overlays' (bytes):
+            ``'ROI'``, ``'Overlays'`` (bytes):
                 Undocumented ImageJ internal region of interest and overlay
                 format. Can be created with the
                 `roifile <https://pypi.org/project/roifile/>`_ package.
-            'Properties' (dict[str, str]):
+            ``'Properties'`` (dict[str, str]):
                 Map of key, value items.
 
         byteorder:
@@ -24393,7 +24504,7 @@ def imagej_metadata_tag(
             values = [str(v) for kv in values.items() for v in kv]
             count = len(values)
         elif func is _doubles:
-            # encode all floats as one blob; count refers to one entry
+            # encode all floats as one blob, count refers to one entry
             values = [values]
             count = 1
         elif mtype in {b'roi ', b' ior'} and isinstance(values, tuple | list):
@@ -24443,28 +24554,30 @@ def imagej_metadata(
             Byte order of TIFF file.
 
     Returns:
-        Metadata dict with optional items:
+        Metadata dict with optional items.
 
-            'Info' (str):
-                Human-readable information as string.
-                Some formats, such as OIF or ScanImage, can be parsed into
-                dicts with :py:func:`matlabstr2py` or the
-                ``oiffile.SettingsFile()`` function of the
-                `oiffile <https://pypi.org/project/oiffile/>`_  package.
-            'Labels' (list[str]):
-                Human-readable labels for each image.
-            'Ranges' (Sequence[float]):
-                Lower and upper values for each channel.
-            'LUTs' (list[numpy.ndarray[(3, 256), 'uint8']]):
-                Color palettes for each channel.
-            'Plot' (bytes):
-                Undocumented ImageJ internal format.
-            'ROI' (bytes), 'Overlays' (list[bytes]):
-                Undocumented ImageJ internal region of interest and overlay
-                format. Can be parsed with the
-                `roifile <https://pypi.org/project/roifile/>`_  package.
-            'Properties' (dict[str, str]):
-                Map of key, value items.
+        - ``'Info'``:
+          Human-readable information as string.
+          Some formats, such as OIF or ScanImage, can be parsed into
+          dicts with :py:func:`matlabstr2py` or the
+          ``oiffile.SettingsFile()`` function of the
+          `oiffile <https://pypi.org/project/oiffile/>`_  package.
+        - ``'Labels'``:
+          Human-readable labels for each image as ``list[str]``.
+        - ``'Ranges'``:
+          Lower and upper values for each channel as ``tuple[float, ...]``.
+        - ``'LUTs'``:
+          Color palettes for each channel as
+          ``list[numpy.ndarray[(3, 256), 'uint8']]``.
+        - ``'Plot'``:
+          Undocumented ImageJ internal format as ``bytes``.
+        - ``'ROI'``, ``'Overlays'``:
+          Undocumented ImageJ internal region of interest and overlay
+          format as ``bytes`` or ``list[bytes]``.
+          Can be parsed with the `roifile <https://pypi.org/project/roifile/>`_
+          package.
+        - ``'Properties'``:
+          Map of key, value items as ``dict[str, str]``.
 
     """
 
@@ -24549,7 +24662,7 @@ def imagej_description_metadata(description: str, /) -> dict[str, Any]:
     """
     _isint = re.compile(r'[+-]?\d+').fullmatch
     _isfloat = re.compile(
-        r'[+-]?(?:(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|Infinity)|NaN'
+        r'[+-]?(?:(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|Infinity|NaN|inf|nan)'
     ).fullmatch
 
     def _unescape(match: re.Match[str], /) -> str:
@@ -24613,17 +24726,18 @@ def imagej_description(
             Additional items to be included in image description:
 
             ImageJ (str):
-                ImageJ version string. The default is '1.11a'.
+                ImageJ version string. Defaults to ``'1.11a'``.
             hyperstack (bool):
                 Image is a hyperstack.
-                The default is ``True`` unless ``colormapped`` is ``True``.
+                Defaults to ``True`` unless ``colormapped`` is ``True``.
             mode (str):
-                Display mode: 'grayscale', 'composite', or 'color'.
-                The default is 'composite' if the image has more than one
-                channel, else 'grayscale', unless ``rgb`` or ``colormapped``
-                are ``True``. Ignored if ``hyperstack`` is ``False``.
+                Display mode: ``'grayscale'``, ``'composite'``, or ``'color'``.
+                Defaults to ``'composite'`` if the image has more than one
+                channel, else ``'grayscale'``, unless ``rgb`` or
+                ``colormapped`` are ``True``.
+                Ignored if ``hyperstack`` is ``False``.
             loop (bool):
-                Loop frames back and forth. The default is ``False``.
+                Loop frames back and forth. Defaults to ``False``.
             finterval (float):
                 Frame interval in seconds.
             fps (float):
@@ -24632,7 +24746,7 @@ def imagej_description(
                 Voxel spacing in ``unit`` units.
             unit (str):
                 Unit for ``spacing`` and X/YResolution tags.
-                Usually 'um' (micrometer) or 'pixel'.
+                Usually ``'um'`` (micrometer) or ``'pixel'``.
             xorigin, yorigin, zorigin (float):
                 X, Y, and Z origins in pixel units.
             images, channels, slices, frames (int):
@@ -24712,8 +24826,18 @@ def imagej_description(
 
     for key, value in metadata.items():
         if key not in {'images', 'channels', 'slices', 'frames', 'SCIFIO'}:
-            val = str(value).lower() if isinstance(value, bool) else value
-            append.append(f'{key.lower()}={_escape(str(val))}')
+            if isinstance(value, bool):
+                val = str(value).lower()
+            elif isinstance(value, float | numpy.floating):
+                if math.isnan(value):
+                    val = 'NaN'
+                elif math.isinf(value):
+                    val = '-Infinity' if value < 0 else 'Infinity'
+                else:
+                    val = str(value)
+            else:
+                val = str(value)
+            append.append(f'{key.lower()}={_escape(val)}')
 
     return '\n'.join(result + append + [''])
 
@@ -24785,13 +24909,17 @@ def jpeg_decode_colorspace(
     jfif: bool,  # noqa: FBT001
     /,
 ) -> tuple[int | None, int | str | None]:
-    """Return JPEG and output color space for ``jpeg_decode`` function.
+    """Return JPEG and output color space for jpeg_decode function.
 
     Parameters:
-        photometric: Photometric interpretation tag value.
-        planarconfig: Planar configuration tag value.
-        extrasamples: Extra samples tag value.
-        jfif: Whether the JPEG data has a JFIF marker.
+        photometric:
+            Photometric interpretation tag value.
+        planarconfig:
+            Planar configuration tag value.
+        extrasamples:
+            Extra samples tag value.
+        jfif:
+            Whether JPEG data has a JFIF marker.
 
     Returns:
         Tuple of JPEG colorspace and output colorspace for ``jpeg_decode``.
@@ -24827,7 +24955,8 @@ def jpeg_shape(jpeg: bytes, /) -> tuple[int, int, int, int]:
         Tuple of (precision, height, width, ncomponents) from the SOF marker.
 
     Raises:
-        ValueError: No SOF marker found.
+        ValueError:
+            No SOF marker found.
 
     """
     unpack_from = struct.unpack_from
@@ -24875,7 +25004,8 @@ def ndpi_jpeg_tile(jpeg: bytes, /) -> tuple[int, int, bytes]:
         Tuple of (tilelength, tilewidth, jpegheader).
 
     Raises:
-        ValueError: Missing required JPEG markers (DRI, SOF0, SOS).
+        ValueError:
+            Missing required JPEG markers (DRI, SOF0, SOS).
 
     """
     unpack_from = struct.unpack_from
@@ -24979,7 +25109,7 @@ def shaped_description_metadata(description: str, /) -> dict[str, Any]:
 
     """
     if description[:6] == 'shape=':
-        # old-style 'shaped' description; not JSON
+        # old-style "shaped" description, not JSON
         shape = tuple(int(i) for i in description[7:-1].split(','))
         return {'shape': shape}
     try:
@@ -25446,7 +25576,7 @@ def astrotiff_description_metadata(
                     continue
                 value, comment = line[9:].strip()[1:].split("'", 1)
                 comment = comment.split('/', 1)[-1].strip()
-            # TODO: string containing single quote '
+            # TODO: support strings containing a single quote
         elif value[0] == '(' and value[-1] == ')':
             # complex number
             value = value[1:-1]
@@ -25466,7 +25596,7 @@ def astrotiff_description_metadata(
                 continue
 
         if key in result:
-            # warn but still overwrite; duplicate keys are invalid in FITS
+            # warn but still overwrite: duplicate keys are invalid in FITS
             logger().warning(logmsg + f'{key}: duplicate key')
 
         result[key] = value
@@ -25595,7 +25725,7 @@ def huron_description_metadata(description: str, /) -> dict[str, Any]:
 def eer_xml_metadata(xmlstr: str, /) -> dict[str, Any]:
     """Return metadata from EER (Electron Event Representation) XML tag values.
 
-    Boolean strings 'Yes' and 'No' are converted to bool.
+    Boolean strings ``'Yes'`` and ``'No'`` are converted to ``bool``.
 
     """
     from xml.etree import ElementTree
@@ -25742,28 +25872,30 @@ def parse_filenames(
         pattern:
             Regular expression pattern matching axes names and chunk indices
             in file names.
-            By default, no pattern matching is performed.
+            By default, do not perform pattern matching.
             Axes names can be specified by matching groups preceding the index
             groups in the file name, be provided as group names for the index
             groups, or be omitted.
-            The predefined 'axes' pattern matches Olympus OIF and Leica TIFF
-            series.
+            The predefined ``'axes'`` pattern matches Olympus OIF and Leica
+            TIFF series.
         axesorder:
-            Indices of axes in pattern. By default, axes are returned in the
-            order they appear in pattern.
+            Indices of axes in pattern.
+            By default, return axes in the order they appear in pattern.
         categories:
             Map of index group matches to integer indices.
             ``{'axislabel': {'category': index}}``
         _shape:
-            Shape of file sequence. The default is
-            ``maximum - minimum + 1`` of the parsed indices for each dimension.
+            Shape of file sequence.
+            Defaults to ``maximum - minimum + 1`` of the parsed indices
+            for each dimension.
 
     Returns:
-        :
-            - Axes names for each dimension.
-            - Shape of file series.
-            - Index of each file in shape.
-            - Filtered sequence of file names.
+        Tuple of axes information.
+
+        - Axes names for each dimension.
+        - Shape of file series.
+        - Index of each file in shape.
+        - Filtered sequence of file names.
 
     Examples:
         >>> parse_filenames(
@@ -26140,21 +26272,22 @@ def reorient(
             return image
 
 
-def repeat_nd(a: ArrayLike, repeats: Sequence[int], /) -> NDArray[Any]:
+def repeat_nd(arr: ArrayLike, repeats: Sequence[int], /) -> NDArray[Any]:
     """Return read-only view into input array with elements repeated.
 
     Zoom image array by integer factors using nearest neighbor interpolation
     (box filter).
 
     Parameters:
-        a: Input array.
+        arr:
+            Input array.
         repeats:
             Number of repetitions to apply along each dimension of input.
-            Length must equal the number of dimensions in ``a``.
+            Length must equal the number of dimensions in ``arr``.
             All values must be positive integers.
 
     Returns:
-        Read-only view of ``a`` with each element repeated along each axis.
+        Read-only view of ``arr`` with each element repeated along each axis.
 
     Examples:
         >>> repeat_nd([[1, 2], [3, 4]], (2, 2))
@@ -26167,13 +26300,15 @@ def repeat_nd(a: ArrayLike, repeats: Sequence[int], /) -> NDArray[Any]:
     reshape: list[int] = []
     shape: list[int] = []
     strides: list[int] = []
-    a = numpy.asarray(a)
-    for stride, size, repeat in zip(a.strides, a.shape, repeats, strict=True):
+    arr = numpy.asarray(arr)
+    for stride, size, repeat in zip(
+        arr.strides, arr.shape, repeats, strict=True
+    ):
         shape.extend((size, repeat))
         strides.extend((stride, 0))
         reshape.append(size * repeat)
     return numpy.lib.stride_tricks.as_strided(
-        a, shape, strides, writeable=False
+        arr, shape, strides, writeable=False
     ).reshape(reshape)
 
 
@@ -26267,16 +26402,14 @@ def squeeze_axes(
             Character codes for dimensions in ``shape``.
         skip:
             Character codes for dimensions whose length-1 dimensions are
-            not removed. The default is 'XY'.
+            not removed. Defaults to ``'XY'``.
 
     Returns:
-        :
-            shape:
-                Sequence of dimension sizes with length-1 dimensions removed.
-            axes:
-                Character codes for dimensions in output ``shape``.
-            kept:
-                Dimensions were kept (True) or removed (False).
+        Tuple of squeezed shape, squeezed axes, and kept flags.
+
+        - shape: Sequence of dimension sizes with length-1 dimensions removed.
+        - axes: Character codes for dimensions in output ``shape``.
+        - kept: Dimensions were kept (True) or removed (False).
 
     Examples:
         >>> squeeze_axes((5, 1, 2, 1, 1), 'TZYXC')
@@ -26329,7 +26462,7 @@ def transpose_axes(
             Length must equal the number of dimensions in ``image``.
         asaxes:
             Character codes for dimensions in output image array.
-            The default is 'CTZYX'.
+            Defaults to ``'CTZYX'``.
 
     Returns:
         Transposed image array.
@@ -26401,7 +26534,7 @@ def reshape_axes(
             Output shape matching output axes.
             Size must match size of ``shape``.
         unknown:
-            Character used for new axes in output. The default is 'Q'.
+            Character used for new axes in output. Defaults to ``'Q'``.
 
     Returns:
         Character codes for dimensions in ``newshape``.
@@ -26428,7 +26561,7 @@ def reshape_axes(
         return '' if isinstance(axes, str) else ()
 
     # if newshape is shorter than shape, pad with trailing 1s so the loop
-    # covers all source dimensions; the extra entries are trimmed at the end
+    # covers all source dimensions. extra entries are trimmed at the end
     lendiff = max(0, len(shape) - len(newshape))
     if lendiff:
         newshape = newshape + (1,) * lendiff
@@ -26473,7 +26606,7 @@ def order_axes(
             are returned in their natural order.
         squeeze:
             Remove length-1 dimensions of nonvarying axes.
-            If all axes are constant, an empty tuple is returned.
+            Return an empty tuple if all axes are constant.
 
     Returns:
         Order of axes sorted by variations in indices.
@@ -26481,7 +26614,7 @@ def order_axes(
         the axis varying fastest is last.
 
     Examples:
-        Axis 0 varies fastest; axis 1 is constant and squeezed out:
+        Axis 0 varies fastest. Axis 1 is constant and squeezed out:
         >>> order_axes(
         ...     [(0, 2, 0), (1, 2, 0), (0, 2, 1), (1, 2, 1)], squeeze=True
         ... )
@@ -26498,15 +26631,17 @@ def order_axes(
 def check_shape(
     page_shape: Sequence[int], series_shape: Sequence[int]
 ) -> bool:
-    """Return if page and series shapes are compatible.
+    """Return whether page and series shapes are compatible.
 
     Compatible means the series product is a multiple of the page product
     and the trailing dimensions of both shapes align such that pages tile
     exactly into the series without remainder.
 
     Parameters:
-        page_shape: Shape of a single page.
-        series_shape: Shape of the full series.
+        page_shape:
+            Shape of single page.
+        series_shape:
+            Shape of full series.
 
     Returns:
         ``True`` if the page can tile exactly into the series, else ``False``.
@@ -26562,10 +26697,14 @@ def subresolution(
     """Return level of subresolution of series or page b vs a.
 
     Parameters:
-        a: Reference page or series.
-        b: Candidate page or series to test against ``a``.
-        p: Downsampling factor per pyramid level.
-        n: Maximum number of pyramid levels to test.
+        a:
+            Reference page or series.
+        b:
+            Candidate page or series to test against ``a``.
+        p:
+            Downsampling factor per pyramid level.
+        n:
+            Maximum number of pyramid levels to test.
 
     Returns:
         Pyramid level of ``b`` relative to ``a``, or ``None`` if ``b`` is not a
@@ -26577,8 +26716,8 @@ def subresolution(
     level = None
     for ax, i, j in zip(a.axes.lower(), a.shape, b.shape, strict=True):
         if ax in 'xyz':
-            # only spatial axes are checked for subresolution; all other axes
-            # must match exactly (handled in the elif branch below)
+            # Only spatial axes are checked for subresolution. All other
+            # axes must match exactly (handled in the elif branch below)
             if level is None:
                 for r in range(n):
                     d = p**r
@@ -26626,7 +26765,7 @@ def pyramidize_series(
             levels.
         samplingfactors:
             Downsampling factors to probe when detecting the pyramid factor.
-            The default is (2, 3, 4).
+            Defaults to ``(2, 3, 4)``.
 
     """
     if samplingfactors is None:
@@ -26685,14 +26824,13 @@ def stack_pages(
             Maximum number of threads to concurrently decode pages or segments.
             By default, use up to :py:attr:`_TIFF.MAXWORKERS` threads.
         out:
-            Output destination for frame data.
-            By default, a new NumPy array is created.
-            If a *numpy.ndarray*, a writable array to which the images
-            are copied.
-            If a string or open file, the file used to create a memory-mapped
-            array.
+            Destination for image data.
+            By default, create a new NumPy array.
+            To write into an existing array, pass a writable, initialized
+            NumPy array of compatible shape and dtype.
+            Other options are described in :py:func:`create_output`.
         **kwargs:
-            Additional arguments passed to :py:meth:`TiffPage.asarray`.
+            Arguments passed to :py:meth:`TiffPage.asarray`.
 
     """
     npages = len(pages)
@@ -26795,33 +26933,6 @@ def stack_pages(
         msg = 'tiled stacking not implemented'
         raise NotImplementedError(msg)
 
-        # def func_tiled(
-        #     page: TiffPage | TiffFrame | None,
-        #     index: tuple[int | slice, ...],
-        #     out: Any = out,
-        #     filecache: FileCache = filecache,
-        #     lock: contextlib.AbstractContextManager[Any] | None = lock,
-        #     kwargs: dict[str, Any] = kwargs,
-        #     /,
-        # ) -> None:
-        #     # read, decode, and copy page data
-        #     if page is None:
-        #         out[index].fill(0)
-        #     else:
-        #         filecache.open(page.parent.filehandle)
-        #         out[index] = page.asarray(lock=lock, **kwargs)
-        #         filecache.close(page.parent.filehandle)
-
-        # if maxworkers < 2:
-        #     for index_tiled, page in zip(tiled.slices(), pages, strict=True):
-        #         func_tiled(page, index_tiled)
-        # else:
-        #     page0.decode
-        #     with ThreadPoolExecutor(maxworkers) as executor:
-        #         # iterate map results to propagate exceptions from workers
-        #         for _ in executor.map(func_tiled, pages, tiled.slices()):
-        #             pass
-
     return out
 
 
@@ -26835,40 +26946,51 @@ def create_output(
     suffix: str | None = None,
     fillvalue: ArrayLike | None = None,
 ) -> NDArray[Any] | numpy.memmap[Any, Any]:
-    """Return NumPy array where data of shape and dtype can be copied.
+    """Return NumPy array of shape and dtype for writing data into.
 
     Parameters:
         out:
-            Kind of array of ``shape`` and ``dtype`` to return:
+            Destination used for returned array.
 
-                ``None``:
-                    Return new array.
-                ``numpy.ndarray``:
-                    Return view of existing array.
-                ``'memmap'`` or ``'memmap:tempdir'``:
-                    Return memory-map to array stored in temporary binary file.
-                ``str`` or open file:
-                    Return memory-map to array stored in specified binary file.
+            - ``None``:
+              Return new array.
+            - ``numpy.ndarray``:
+              Return view of existing array.
+            - ``'memmap'`` or ``'memmap:<dir>'``:
+              Return memory-map to array stored in temporary binary file
+              in the system temporary directory or in ``<dir>``.
+            - ``str`` or open file:
+              Return memory-map to array stored in specified binary file.
+
         shape:
             Shape of array to return.
+            If ``out`` is an existing array, it must be reshapable
+            to ``shape``.
         dtype:
             Data type of array to return.
-            If ``out`` is an existing array, ``dtype`` must be castable to its
-            data type.
+            If ``None``, use the NumPy default ``float64``.
+            If ``out`` is an existing array, ``dtype`` must be safely
+            castable to its data type.
         mode:
-            File mode to create memory-mapped array.
-            Default: ``'w+'``. Creates new or overwrites existing file for
-            reading and writing.
+            File mode for memory-mapped array, passed to ``numpy.memmap``.
+
+            - ``'w+'`` (default):
+              create or overwrite file for reading and writing.
+            - ``'r+'``: open existing file for reading and writing.
+            - ``'r'``: open file read-only.
+            - ``'c'``: open file copy-on-write.
+
+            Ignored if ``out`` is ``None`` or an existing array.
         suffix:
-            Suffix of ``NamedTemporaryFile`` if ``out`` is ``'memmap'``.
-            Default: ``'.memmap'``.
+            Temporary file suffix for memory-mapped output.
+            Defaults to ``'.memmap'``.
         fillvalue:
             Value to initialize output array.
             Must be broadcastable to ``shape``.
-            By default, return uninitialized array.
+            If ``None`` (default), leave the output uninitialized.
 
     Returns:
-        NumPy array or memory-mapped array of ``shape`` and ``dtype``.
+        Array of ``shape`` and ``dtype``, as view, new array, or memory-map.
 
     Raises:
         ValueError:
@@ -26920,13 +27042,13 @@ def matlabstr2py(matlabstr: str, /) -> Any:
     Use to access ScanImage metadata.
 
     Parameters:
-        matlabstr: String representation of Matlab objects.
+        matlabstr:
+            String representation of Matlab objects.
 
     Returns:
-        Matlab structures are returned as ``dict``.
-        Matlab arrays or cells are returned as ``lists``.
-        Other Matlab objects are returned as ``str``, ``bool``, ``int``,
-        or ``float``.
+        Matlab structures as ``dict``.
+        Matlab arrays or cells as ``lists``.
+        Other Matlab objects as ``str``, ``bool``, ``int``, or ``float``.
 
     Examples:
         >>> matlabstr2py('1')
@@ -27084,11 +27206,11 @@ def strptime(datetime_string: str, fmt: str | None = None, /) -> DateTime:
             String representation of date and time.
         fmt:
             Format of ``datetime_string``.
-            By default, several datetime formats commonly found in TIFF files
-            are parsed.
+            By default, parse several datetime formats commonly found in TIFF.
 
     Raises:
-        ValueError: ``datetime_string`` does not match any known format.
+        ValueError:
+            ``datetime_string`` does not match any known format.
 
     Examples:
         >>> strptime('2022:08:01 22:23:24')
@@ -27181,7 +27303,7 @@ def astype(
 ) -> Any:
     """Return argument converted to first matching type.
 
-    By default, tries to convert to ``int``, ``float``, ``bool``
+    By default, try to convert to ``int``, ``float``, ``bool``
     (via ``asbool``), and ``str`` (via ``bytes2str``), in that order.
 
     >>> astype('42')
@@ -27260,7 +27382,7 @@ def unique_strings(strings: Iterable[str], /) -> Iterator[str]:
 def format_size(size: float, /, threshold: float = 1536) -> str:
     """Return file size as string from byte size.
 
-    Sizes below 1.5 KiB (1536 B) are shown in bytes; larger sizes are
+    Sizes below 1.5 KiB (1536 B) are shown in bytes. Larger sizes are
     shown in the largest unit that keeps the value below the threshold.
 
     >>> format_size(1234)
@@ -27279,7 +27401,7 @@ def format_size(size: float, /, threshold: float = 1536) -> str:
 
 
 def identityfunc(arg: Any, /, *args: Any, **kwargs: Any) -> Any:
-    """Single argument identity function.
+    """Return argument unchanged.
 
     >>> identityfunc('arg')
     'arg'
@@ -27289,7 +27411,7 @@ def identityfunc(arg: Any, /, *args: Any, **kwargs: Any) -> Any:
 
 
 def nullfunc(*args: Any, **kwargs: Any) -> None:
-    """Null function.
+    """Return None.
 
     >>> nullfunc('arg', kwarg='kwarg')
 
@@ -27321,7 +27443,8 @@ def peek_iterator(iterator: Iterator[Any], /) -> tuple[Any, Iterator[Any]]:
     The original iterator must not be used after calling this function.
 
     Raises:
-        StopIteration: Iterator is empty.
+        StopIteration:
+            Iterator is empty.
 
     >>> first, it = peek_iterator(iter((0, 1, 2)))
     >>> first
@@ -27381,7 +27504,7 @@ def excel_datetime(
         timestamp:
             Excel serial date (days since epoch, fractional part is time).
         epoch:
-            Ordinal of day 0. Default is 1899-12-30 (standard Excel epoch).
+            Ordinal of day 0. Defaults to 1899-12-30 (standard Excel epoch).
 
     >>> excel_datetime(40237.029999999795)
     datetime.datetime(2010, 2, 28, 0, 43, 11, 999982)
@@ -27433,10 +27556,11 @@ NATIVE_BYTEORDER: str = '>' if sys.byteorder == 'big' else '<'
 
 
 def byteorder_isnative(byteorder: str, /) -> bool:
-    """Return if byteorder matches the system's native byteorder.
+    """Return whether byteorder matches the system's native byteorder.
 
-    The byte-order characters are '<' (little-endian), '>' (big-endian),
-    '=' (native), as well as the sys.byteorder strings 'little' and 'big'.
+    The byte-order characters are ``'<'`` (little-endian),
+    ``'>'`` (big-endian), ``'='`` (native), as well as the
+    ``sys.byteorder`` strings ``'little'`` and ``'big'``.
 
     >>> byteorder_isnative('=')
     True
@@ -27449,10 +27573,11 @@ def byteorder_isnative(byteorder: str, /) -> bool:
 
 
 def byteorder_compare(byteorder: str, other: str, /) -> bool:
-    """Return if two NumPy byte-order characters are equivalent.
+    """Return whether two NumPy byte-order characters are equivalent.
 
-    The byte-order characters are '<' (little-endian), '>' (big-endian),
-    '=' (native), and '|' (not applicable). '|' matches any order.
+    The byte-order characters are ``'<'`` (little-endian),
+    ``'>'`` (big-endian), ``'='`` (native), and ``'|'`` (not applicable).
+    ``'|'`` matches any order.
 
     >>> byteorder_compare('<', '<')
     True
@@ -27483,9 +27608,9 @@ def bytes2str(
             Bytes to decode.
         encoding:
             Character encoding of ``b``.
-            The default is to try UTF-8, falling back to cp1252 on failure.
+            By default, try UTF-8, falling back to cp1252 on failure.
         errors:
-            Error handling for :py:meth:`bytes.decode`.
+            Error handling for ``bytes.decode``.
 
     Raises:
         UnicodeDecodeError:
@@ -27555,10 +27680,17 @@ def xml2dict(
     """Return XML as dictionary.
 
     Parameters:
-        xml: XML data to convert.
-        sanitize: Remove prefix from from etree Element.
-        prefix: Prefixes for dictionary keys.
-        sep: Sequence separator. Pass empty string to disable sequence parsing.
+        xml:
+            XML data to convert.
+        sanitize:
+            Remove prefix from from etree Element.
+        prefix:
+            Prefixes for dictionary keys.
+        sep:
+            Sequence separator. Pass empty string to disable sequence parsing.
+
+    Returns:
+        Dictionary representation of XML.
 
     Examples:
         >>> xml2dict(
@@ -27648,7 +27780,7 @@ def hexdump(
             of this value.
         ellipsis:
             Characters to insert for snipped content of long hexdump.
-            The default is '...'.
+            Defaults to ``'...'``.
 
     Examples:
         >>> import binascii
@@ -27668,8 +27800,9 @@ def hexdump(
             return ''
         nlines = 1
     else:
-        # addr is a printf-style format string; addr % 1 gives a sample
-        # formatted address used to measure the printed width
+        # addr is a printf-style format string.
+        # addr % 1 gives a sample formatted address used to measure the
+        # printed width
         addr = b'%%0%ix: ' % len(b'%x' % size)
         bytesperline = min(
             modulo * (((width - len(addr % 1)) // 4) // modulo), size
@@ -27744,7 +27877,7 @@ def hexdump(
 
 
 def isprintable(string: str | bytes, /) -> bool:
-    r"""Return if all characters in string are printable.
+    r"""Return whether all characters in string are printable.
 
     >>> isprintable('abc')
     True
@@ -27826,19 +27959,19 @@ def pformat_xml(xml: str | bytes, /) -> str:
         assert isinstance(formatted, bytes)
         result = bytes2str(formatted)
     except ImportError:
-        # lxml not installed; fall back to stdlib minidom
+        # lxml not installed: fall back to stdlib minidom
         try:
             result = parseString(xmlb).toprettyxml(indent=' ')  # noqa: S318
         except Exception:
             result = bytes2str(xmlb).replace('><', '>\n<')
     except Exception:
-        # lxml parse error; fall back to stdlib minidom
+        # lxml parse error: fall back to stdlib minidom
         try:
             result = parseString(xmlb).toprettyxml(indent=' ')  # noqa: S318
         except Exception:
             result = bytes2str(xmlb).replace('><', '>\n<')
-    # strip blank lines; normalize whitespace: halve indent levels (lxml uses
-    # 2-space, minidom 1-space), collapse internal tabs/spaces
+    # strip blank lines and normalize whitespace. halve indent levels
+    # (lxml uses 2-space, minidom 1-space), collapse internal tabs/spaces
     return '\n'.join(
         line.replace('  ', ' ').replace('\t', ' ').rstrip()
         for line in result.splitlines()
@@ -27874,7 +28007,7 @@ def pformat(
     try:
         if isinstance(arg, bytes):
             if arg[:5].lower() == b'<?xml' or arg[-4:] == b'OME>':
-                # convert XML bytes to str; fall through to str handling below
+                # convert XML bytes to str, fall through to str handling below
                 arg = bytes2str(arg)
             elif isprintable(arg):
                 arg = clean_whitespace(bytes2str(arg))
@@ -27955,10 +28088,10 @@ def snipstr(
             Maximum length of returned string.
         snipat:
             Approximate position at which to split long strings.
-            The default is 0.5.
+            Defaults to ``0.5``.
         ellipsis:
             Characters to insert between splits of long strings.
-            The default is '\u2026'.
+            Defaults to ``'\u2026'``.
 
     Examples:
         >>> snipstr('abcdefghijklmnop', 8, ellipsis='...')
@@ -28023,14 +28156,17 @@ def enumarg(enumtype: type[enum.IntEnum], arg: Any, /) -> enum.IntEnum:
     """Return enum member from its name or value.
 
     Parameters:
-        enumtype: Type of IntEnum.
-        arg: Name or value of enum member.
+        enumtype:
+            Type of IntEnum.
+        arg:
+            Name or value of enum member.
 
     Returns:
         Enum member matching name or value.
 
     Raises:
-        ValueError: No enum member matches name or value.
+        ValueError:
+            No enum member matches name or value.
 
     Examples:
         >>> enumarg(PHOTOMETRIC, 2)
@@ -28106,16 +28242,19 @@ def kwargs_notnone(**kwargs: Any) -> dict[str, Any]:
 def logger() -> logging.Logger:
     """Return logger for tifffile module.
 
-    Tifffile reports problems with files via the 'tifffile' logger.
+    Tifffile reports problems with files via this logger.
     The log levels follow this convention:
-    ERROR means that the returned image data may be wrong or incomplete,
+    ``ERROR`` means that the returned image data may be wrong or incomplete,
     for example, zero-filled segments, skipped pages, or missing files.
-    WARNING means that the file is non-conforming or contains invalid
+    ``WARNING`` means that the file is non-conforming or contains invalid
     metadata, but the returned image data are believed to be correct.
     Image data omitted from a series because they do not fit its structure,
-    but accessible via TiffFile.pages, are reported as WARNING.
-    DEBUG messages are diagnostics only.
+    but accessible via TiffFile.pages, are also reported as warning.
+    ``DEBUG`` messages are diagnostics only.
     The message texts are not part of any convention.
+
+    Returns:
+        Logger named ``'tifffile'``.
 
     """
     return logging.getLogger('tifffile')
@@ -28136,7 +28275,7 @@ def validate_jhove(
         filename:
             Name of TIFF file to validate.
         jhove:
-            Path of jhove app. The default is 'jhove'.
+            Path of jhove app. Defaults to ``'jhove'``.
         ignore:
             Jhove error message to ignore.
 
@@ -28185,24 +28324,26 @@ def tiffcomment(
 
     Parameters:
         arg:
-            Specifies TIFF file to open.
+            TIFF file to open.
         comment:
             7-bit ASCII string or bytes to replace existing tag value.
             The existing value is zeroed.
         pageindex:
-            Index of page which ImageDescription tag value to
-            read or replace. The default is 0.
+            Index of page which ImageDescription tag value to read or replace.
+            Defaults to ``0``.
         tagcode:
             Code of tag which value to read or replace.
-            The default is 270 (ImageDescription).
+            Defaults to ``270`` (ImageDescription).
 
     Returns:
-        ``None``, if ``comment`` is specified. Else, the current value of the
-        specified tag in the specified page.
+        ``None``, if ``comment`` is specified. Otherwise, the current value
+        of the specified tag in the specified page.
 
     Raises:
-        IndexError: If ``pageindex`` is not found.
-        ValueError: If the specified tag is not found in the page.
+        IndexError:
+            If ``pageindex`` is not found.
+        ValueError:
+            If the specified tag is not found in the page.
 
     """
     if pageindex is None:
@@ -28246,7 +28387,7 @@ def tiff2fsspec(
 ) -> str:
     """Write fsspec ReferenceFileSystem in JSON format for data in TIFF file.
 
-    By default, the first series, including all levels, is exported.
+    By default, export the first series, including all levels.
 
     Parameters:
         filename:
@@ -28255,7 +28396,7 @@ def tiff2fsspec(
             Base URL of the remote TIFF file, without filename.
         out:
             Name of output JSON file.
-            The default is ``filename`` with a '.json' extension appended.
+            Defaults to ``filename`` with a ``'.json'`` extension appended.
         key, series, level, chunkmode, fillvalue, zattrs, squeeze:
             Passed to :py:meth:`TiffFile.aszarr`.
         groupname, version, zarr_format:
@@ -28299,19 +28440,19 @@ def lsm2bin(
 ) -> None:
     """Convert [MP]TZCYX LSM file to series of BIN files.
 
-    One BIN file containing 'ZCYX' data is created for each position, time,
-    and tile. The position, time, and tile indices are encoded at the end
-    of the filenames.
+    One BIN file containing ``'ZCYX'`` data is created for each position,
+    time, and tile. The position, time, and tile indices are encoded at the
+    end of the filenames.
 
     Parameters:
         lsmfile:
             Name of LSM file to convert.
         binfile:
             Common name of output BIN files.
-            The default is the name of the LSM file.
+            Defaults to the name of the LSM file.
         tile:
             Y and X dimension sizes of BIN files.
-            The default is (256, 256).
+            Defaults to ``(256, 256)``.
         verbose:
             Print status of conversion.
 
@@ -28433,18 +28574,18 @@ def imshow(
         bitspersample:
             Number of bits per channel in integer RGB images.
         interpolation:
-           Image interpolation method used in ``matplotlib.imshow``.
-           The default is 'bilinear' for image dimensions > 512,
-           else 'nearest'.
+           Image interpolation method used in ``matplotlib.pyplot.imshow``.
+           Defaults to ``'bilinear'`` if image dimensions > 512,
+           otherwise ``'nearest'``.
         cmap:
             Colormap mapping non-RGBA scalar data to colors.
             See ``matplotlib.colors.Colormap``.
         vmin:
             Minimum of data range covered by colormap.
-            By default, the complete range of the data is covered.
+            By default, cover the complete range of the data.
         vmax:
             Maximum of data range covered by colormap.
-            By default, the complete range of the data is covered.
+            By default, cover the complete range of the data.
         figure:
             Matplotlib figure to use for plotting.
             See ``matplotlib.figure.Figure``.
@@ -28463,7 +28604,7 @@ def imshow(
         show:
             Display figure.
         **kwargs:
-            Additional arguments passed to :py:func:`matplotlib.pyplot.imshow`.
+            Arguments passed to ``matplotlib.pyplot.imshow``.
 
     Returns:
         Matplotlib figure, subplot, and plot axis.
@@ -28788,7 +28929,7 @@ def imshow(
 
 
 def askopenfilename(**kwargs: Any) -> str:
-    """Return file name from Tkinter's file open dialog, or '' if cancelled."""
+    """Return file name from Tkinter file dialog, or ``''`` if cancelled."""
     from tkinter import Tk, filedialog
 
     root = Tk()
@@ -28802,7 +28943,21 @@ def askopenfilename(**kwargs: Any) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Tifffile command line usage main function."""
+    """Run command line interface.
+
+    Preview image and metadata in specified files or all files in directory.
+
+    ``python -m tifffile [options] <filename>``
+
+    Parameters:
+        argv:
+            Command line arguments including program name.
+            By default, use ``sys.argv``.
+
+    Returns:
+        Exit status code, ``0`` for success.
+
+    """
     import argparse
 
     def _best_level(s: Any, requested: int, /) -> int:
