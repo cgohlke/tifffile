@@ -4,6 +4,13 @@
 Revisions
 =========
 
+2026.12.12
+
+- Fix reading compressed strips where last strip has extra rows (#338).
+- Limit output size of fallback zlib, lzma, and zstd decoders (security).
+- Write Java-compatible ImageJ non-finite values and read Python spellings.
+- Improve docstrings.
+
 2026.11.26
 
 - Reject NDTiff.index file names outside directory (security).
