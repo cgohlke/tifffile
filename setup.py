@@ -113,15 +113,15 @@ setup(
     python_requires='>=3.12',
     install_requires=[
         'numpy>=2.1',
-        # 'imagecodecs>=2026.8.16',
+        # 'imagecodecs>=2027.1.1',
     ],
     extras_require={
-        'codecs': ['imagecodecs>=2026.8.16'],
+        'codecs': ['imagecodecs>=2027.1.1'],
         'xml': ['lxml'],
         'zarr': ['zarr>=3.3.0', 'fsspec', 'kerchunk'],
         'plot': ['matplotlib'],
         'all': [
-            'imagecodecs>=2026.8.16',
+            'imagecodecs>=2027.1.1',
             'matplotlib',
             'lxml',
             'zarr>=3.3.0',
@@ -160,13 +160,17 @@ setup(
     platforms=['any'],
     classifiers=[
         'Development Status :: 4 - Beta',
-        'Intended Audience :: Science/Research',
         'Intended Audience :: Developers',
+        'Intended Audience :: Science/Research',
         'Operating System :: OS Independent',
         'Programming Language :: Python :: 3 :: Only',
         'Programming Language :: Python :: 3.12',
         'Programming Language :: Python :: 3.13',
         'Programming Language :: Python :: 3.14',
         'Programming Language :: Python :: 3.15',
+        'Topic :: Scientific/Engineering :: Bio-Informatics',
+        'Topic :: Scientific/Engineering :: Image Processing',
+        'Topic :: Software Development :: Libraries',
+        'Typing :: Typed',
     ],
 )
