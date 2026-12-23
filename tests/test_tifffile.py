@@ -12268,6 +12268,66 @@ def test_read_stk_noname() -> None:
         assert__str__(tif)
 
 
+@pytest.mark.parametrize('inline', [True, False])
+def test_read_ndpi_short_ascii(inline: bool) -> None:
+    """Test NDPI short ASCII tag values stored inline or out-of-line.
+
+    The NDPI specification stores strings out-of-line even if they fit
+    into the IFD entry, but some writers store short strings inline
+    as in classic TIFF.
+
+    """
+    strings = b'Hamamatsu\x00C13220\x00NDP.scan\x00RGB\x00A1\x00'
+    strip_offset = 512
+    side = 128
+    strip_nbytes = side * side
+    ifd_offset = strip_offset + strip_nbytes
+
+    def value4(fmt: str, value: int) -> bytes:
+        return struct.pack(fmt, value).ljust(4, b'\x00')
+
+    entries = [
+        (256, 4, 1, value4('<I', side)),  # ImageWidth
+        (257, 4, 1, value4('<I', side)),  # ImageLength
+        (258, 3, 1, value4('<H', 8)),  # BitsPerSample
+        (259, 3, 1, value4('<H', 1)),  # Compression
+        (262, 3, 1, value4('<H', 1)),  # PhotometricInterpretation
+        (271, 2, 10, value4('<I', 12)),  # Make
+        (272, 2, 7, value4('<I', 22)),  # Model
+        (273, 4, 1, value4('<I', strip_offset)),  # StripOffsets
+        (277, 3, 1, value4('<H', 1)),  # SamplesPerPixel
+        (278, 4, 1, value4('<I', side)),  # RowsPerStrip
+        (279, 4, 1, value4('<I', strip_nbytes)),  # StripByteCounts
+        (305, 2, 9, value4('<I', 29)),  # Software
+        (65420, 4, 1, value4('<I', 1)),  # NDPI_FORMAT_FLAG
+        (65421, 11, 1, value4('<f', 20.0)),  # SourceLens
+        (65459, 2, 4, b'RGB\x00' if inline else value4('<I', 38)),
+        (65427, 2, 3, b'A1\x00\x00' if inline else value4('<I', 42)),
+    ]
+    ifd = bytearray(struct.pack('<H', len(entries)))
+    for code, dtype, count, value in entries:
+        ifd += struct.pack('<HHI', code, dtype, count) + value
+    ifd += struct.pack('<Q', 0)  # next IFD
+    ifd += b'\x00\x00\x00\x00' * len(entries)  # high bits of offsets
+    ifd += struct.pack('<Q', 0)
+
+    data = bytearray(ifd_offset + len(ifd))
+    data[0:12] = struct.pack('<HHQ', 0x4949, 42, ifd_offset)
+    data[12 : 12 + len(strings)] = strings
+    # non-ASCII filler: the inline 'A1' value misread as an offset
+    # points into this region
+    data[strip_offset:ifd_offset] = b'\xff' * strip_nbytes
+    data[ifd_offset:] = ifd
+
+    with TiffFile(BytesIO(bytes(data)), is_ndpi=True) as tif:
+        assert tif.is_ndpi
+        page = tif.pages.first
+        assert page.tags[271].value == 'Hamamatsu'
+        assert page.tags[65459].value == 'RGB'
+        assert page.tags[65427].value == 'A1'
+        assert page.shape == (side, side)
+
+
 @pytest.mark.skipif(
     SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
     reason=REASON,

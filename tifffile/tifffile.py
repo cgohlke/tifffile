@@ -10948,6 +10948,35 @@ class TiffTag:
 
         valuesize = count * struct.calcsize(valueformat)
         if (
+            tiff.is_ndpi
+            and dtype == 2
+            and valuesize <= tiff.tagoffsetthreshold
+            and TiffTag._is_ascii_string(value[:valuesize])
+        ):
+            # The NDPI specification stores strings out-of-line even if
+            # they fit into the IFD entry, but some writers store short
+            # strings inline as in classic TIFF. The two encodings are
+            # ambiguous, so prefer the offset unless it does not point
+            # to an ASCII string, in which case the value is inline.
+            candidate = struct.unpack(tiff.offsetformat, value)[0]
+            candidate_is_string = False
+            if 8 <= candidate and candidate + valuesize <= fh.size:
+                position = fh.tell()
+                try:
+                    fh.seek(candidate)
+                    candidate_is_string = TiffTag._is_ascii_string(
+                        fh.read(valuesize)
+                    )
+                finally:
+                    fh.seek(position)
+            if not candidate_is_string:
+                value = TiffTag._process_value(
+                    value[:valuesize], code, dtype, offset
+                )
+                return cls(
+                    parent, offset, code, dtype, count, value, valueoffset
+                )
+        if (
             valuesize > tiff.tagoffsetthreshold
             or (tiff.is_ndpi and dtype == 2)  # NDPI string never stored inline
             or code in TIFF.TAG_READERS  # TODO: only works with offsets?
@@ -10990,6 +11019,18 @@ class TiffTag:
         value = TiffTag._process_value(value, code, dtype, offset)
 
         return cls(parent, offset, code, dtype, count, value, valueoffset)
+
+    @staticmethod
+    def _is_ascii_string(value: bytes, /) -> bool:
+        """Return whether bytes look like a TIFF ASCII string value.
+
+        Printable ASCII and common whitespace characters, optionally
+        terminated or padded with NUL bytes.
+
+        """
+        return all(
+            byte in {0, 9, 10, 13} or 32 <= byte < 127 for byte in value
+        )
 
     @staticmethod
     def _read_value(  # noqa: PLR0917
