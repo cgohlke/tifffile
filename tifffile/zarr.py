@@ -57,17 +57,17 @@ from typing import TYPE_CHECKING, Literal, override
 
 import numpy
 import zarr
-
-try:
-    from zarr.abc.codec import ArrayBytesCodec
-    from zarr.abc.store import ByteRequest, Store
-    from zarr.core.buffer.cpu import NDBuffer as NDBufferCPU
-    from zarr.core.chunk_grids import ChunkGrid
-    from zarr.core.common import parse_named_configuration
-    from zarr.core.indexing import BasicIndexer
-except ImportError as exc:
-    msg = f'zarr {zarr.__version__} < 3 is not supported'
-    raise ValueError(msg) from exc
+from zarr.abc.codec import ArrayBytesCodec
+from zarr.abc.store import (
+    ByteRequest,
+    OffsetByteRequest,
+    RangeByteRequest,
+    Store,
+)
+from zarr.core.buffer.cpu import NDBuffer as NDBufferCPU
+from zarr.core.chunk_grids import ChunkGrid
+from zarr.core.common import parse_named_configuration
+from zarr.core.indexing import BasicIndexer
 
 from .tifffile import (
     CHUNKMODE,
@@ -1253,12 +1253,11 @@ class ZarrTiffStore(ZarrStore):
     ) -> Buffer | None:
         """Return value associated with key."""
         # print(f'get({key=}, {byte_range=})')
-        if byte_range is not None:
-            msg = f'{byte_range=!r} not supported'
-            raise NotImplementedError(msg)
-
         if key in self._store:
-            return prototype.buffer.from_bytes(self._store[key])
+            value = self._store[key]
+            return prototype.buffer.from_bytes(
+                value[_byte_range_slice(byte_range, len(value))]
+            )
 
         if key.endswith(('.zmetadata', '.zarray', '.zgroup', '.zattrs')):
             return None
@@ -1295,8 +1294,9 @@ class ZarrTiffStore(ZarrStore):
                 self._filecache.close(fh)
             if self._transform is not None:
                 chunk = self._transform(chunk)
+            raw = chunk.reshape(-1).view('B')
             return prototype.buffer.from_array_like(
-                chunk.reshape(-1).view('B')
+                raw[_byte_range_slice(byte_range, raw.size)]
             )
 
         assert offset is not None
@@ -1329,7 +1329,10 @@ class ZarrTiffStore(ZarrStore):
         if chunk.size != product(chunks):
             msg = f'{chunk.size=} != {product(chunks)=}'
             raise RuntimeError(msg)
-        return prototype.buffer.from_array_like(chunk.reshape(-1).view('B'))
+        raw = chunk.reshape(-1).view('B')
+        return prototype.buffer.from_array_like(
+            raw[_byte_range_slice(byte_range, raw.size)]
+        )
 
     @override
     async def exists(self, key: str) -> bool:
@@ -1736,12 +1739,11 @@ class ZarrFileSequenceStore(ZarrStore):
         byte_range: ByteRequest | None = None,
     ) -> Buffer | None:
         """Return value associated with key."""
-        if byte_range is not None:
-            msg = f'{byte_range=!r} not supported'
-            raise NotImplementedError(msg)
-
         if key in self._store:
-            return prototype.buffer.from_bytes(self._store[key])
+            value = self._store[key]
+            return prototype.buffer.from_bytes(
+                value[_byte_range_slice(byte_range, len(value))]
+            )
 
         if key.endswith(('.zmetadata', '.zarray', '.zgroup', '.zattrs')):
             # catch legacy zarr v2 keys
@@ -1760,7 +1762,10 @@ class ZarrFileSequenceStore(ZarrStore):
             )
         else:
             chunk = self._imread(filename, **self._kwargs)
-        return prototype.buffer.from_array_like(chunk.reshape(-1).view('B'))
+        raw = chunk.reshape(-1).view('B')
+        return prototype.buffer.from_array_like(
+            raw[_byte_range_slice(byte_range, raw.size)]
+        )
 
     def write_fsspec(
         self,
@@ -2605,6 +2610,17 @@ def _enum_name(
     if isinstance(value, enum.Enum):
         return enum_cls(value.value).name
     return enum_cls(value).name
+
+
+def _byte_range_slice(byte_range: ByteRequest | None, size: int, /) -> slice:
+    """Return slice selecting byte range from buffer of size."""
+    if byte_range is None:
+        return slice(None)
+    if isinstance(byte_range, RangeByteRequest):
+        return slice(byte_range.start, byte_range.end)
+    if isinstance(byte_range, OffsetByteRequest):
+        return slice(byte_range.offset, None)
+    return slice(max(0, size - byte_range.suffix), None)
 
 
 def _setattrs(obj: object, /, **kwargs: Any) -> None:
