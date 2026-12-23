@@ -26016,6 +26016,174 @@ def test_sequence_store_listing() -> None:
         tifs.close()
 
 
+@pytest.mark.skipif(SKIP_ZARR, reason=REASON)
+@pytest.mark.parametrize('chunkmode', [0, 2])
+def test_zarr_store_byte_range(chunkmode: int) -> None:
+    """Test ZarrTiffStore.get with ByteRequest ranges."""
+    import asyncio
+
+    from zarr.abc.store import (
+        OffsetByteRequest,
+        RangeByteRequest,
+        SuffixByteRequest,
+    )
+    from zarr.core.buffer import default_buffer_prototype
+
+    data = numpy.arange(40 * 50, dtype=numpy.uint16).reshape((40, 50))
+    proto = default_buffer_prototype()
+
+    def tiles() -> Iterator[NDArray[Any] | None]:
+        for i in range(2):
+            for j in range(2):
+                if (i, j) == (0, 1):
+                    yield None
+                else:
+                    tile = numpy.zeros((32, 32), dtype=data.dtype)
+                    sub = data[i * 32 : i * 32 + 32, j * 32 : j * 32 + 32]
+                    tile[: sub.shape[0], : sub.shape[1]] = sub
+                    yield tile
+
+    expected_data = data.copy()
+    expected_data[:32, 32:] = 0
+
+    with TempFileName(f'zarr_store_byte_range_{chunkmode}') as filename:
+        imwrite(
+            filename,
+            tiles(),
+            shape=data.shape,
+            dtype=data.dtype,
+            tile=(32, 32),
+            photometric='minisblack',
+        )
+        with imread(filename, return_as='zarr', chunkmode=chunkmode) as store:
+            for key in ('zarr.json', 'c/0/0'):
+                full_buf = asyncio.run(store.get(key, proto))
+                assert full_buf is not None
+                full = full_buf.to_bytes()
+                n = len(full)
+
+                for req, expected in (
+                    (RangeByteRequest(4, 20), full[4:20]),
+                    (RangeByteRequest(n - 4, n + 10), full[n - 4 :]),
+                    (OffsetByteRequest(8), full[8:]),
+                    (OffsetByteRequest(n + 10), b''),
+                    (SuffixByteRequest(12), full[n - 12 :]),
+                    (SuffixByteRequest(0), b''),
+                    (SuffixByteRequest(n + 10), full),
+                ):
+                    buf = asyncio.run(store.get(key, proto, byte_range=req))
+                    assert buf is not None
+                    assert buf.to_bytes() == expected
+
+                with pytest.raises(TypeError, match='Unexpected byte_range'):
+                    asyncio.run(
+                        store.get(
+                            key,
+                            proto,
+                            byte_range=(0, 4),  # type: ignore[arg-type]
+                        )
+                    )
+
+            missing_key = '.zarray' if chunkmode else 'c/0/1'
+            assert (
+                asyncio.run(
+                    store.get(
+                        missing_key, proto, byte_range=RangeByteRequest(0, 4)
+                    )
+                )
+                is None
+            )
+
+            partial = asyncio.run(
+                store.get_partial_values(
+                    proto,
+                    [
+                        ('zarr.json', RangeByteRequest(0, 10)),
+                        ('c/0/0', OffsetByteRequest(4)),
+                        (missing_key, SuffixByteRequest(4)),
+                    ],
+                )
+            )
+            assert partial[0] is not None
+            assert partial[0].to_bytes() == store._store['zarr.json'][:10]
+            assert partial[1] is not None
+            full_c00 = asyncio.run(store.get('c/0/0', proto))
+            assert full_c00 is not None
+            assert partial[1].to_bytes() == full_c00.to_bytes()[4:]
+            assert partial[2] is None
+
+            z = zarr.open(store, mode='r')
+            assert array_equal(z[:], expected_data)
+            assert array_equal(z[5:37, 10:45], expected_data[5:37, 10:45])
+            assert array_equal(z[35, 42], expected_data[35, 42])
+
+
+@pytest.mark.skipif(SKIP_ZARR, reason=REASON)
+def test_sequence_store_byte_range() -> None:
+    """Test ZarrFileSequenceStore.get with ByteRequest ranges."""
+    import asyncio
+
+    from zarr.abc.store import (
+        OffsetByteRequest,
+        RangeByteRequest,
+        SuffixByteRequest,
+    )
+    from zarr.core.buffer import default_buffer_prototype
+
+    proto = default_buffer_prototype()
+    data = numpy.arange(2 * 16 * 16, dtype=numpy.uint16).reshape((2, 16, 16))
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        files = []
+        for i in range(2):
+            fname = os.path.join(tmpdir, f'frame_{i}.tif')
+            imwrite(fname, data[i])
+            files.append(fname)
+        tifs = TiffSequence(files)
+        with tifs.aszarr() as store:
+            for key in ('zarr.json', 'c/0/0/0'):
+                full_buf = asyncio.run(store.get(key, proto))
+                assert full_buf is not None
+                full = full_buf.to_bytes()
+                n = len(full)
+
+                for req, expected in (
+                    (RangeByteRequest(2, 14), full[2:14]),
+                    (RangeByteRequest(n - 2, n + 10), full[n - 2 :]),
+                    (OffsetByteRequest(6), full[6:]),
+                    (SuffixByteRequest(8), full[n - 8 :]),
+                    (SuffixByteRequest(0), b''),
+                    (SuffixByteRequest(n + 10), full),
+                ):
+                    buf = asyncio.run(store.get(key, proto, byte_range=req))
+                    assert buf is not None
+                    assert buf.to_bytes() == expected
+
+                with pytest.raises(TypeError, match='Unexpected byte_range'):
+                    asyncio.run(
+                        store.get(
+                            key,
+                            proto,
+                            byte_range=(0, 4),  # type: ignore[arg-type]
+                        )
+                    )
+
+            assert (
+                asyncio.run(
+                    store.get(
+                        'c/9/0/0', proto, byte_range=RangeByteRequest(0, 4)
+                    )
+                )
+                is None
+            )
+
+            z = zarr.open(store, mode='r')
+            assert array_equal(z[:], data)
+            assert array_equal(z[0, 3:11, 4:12], data[0, 3:11, 4:12])
+            assert array_equal(z[1, 7, 9], data[1, 7, 9])
+        tifs.close()
+
+
 @pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
 def test_sequence_imread() -> None:
     """Test TiffSequence with imagecodecs.imread."""
