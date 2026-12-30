@@ -300,8 +300,11 @@ def packbits_decode(encoded: bytes, /, *, out: Any = None) -> bytes:
     r"""Decompress PackBits encoded byte string.
 
     Parameters:
-        encoded: PackBits encoded byte string.
-        out: Output buffer (currently unused).
+        encoded:
+            PackBits encoded byte string.
+        out:
+            Size of decompressed data in bytes or buffer of that size.
+            Output is truncated to this size.
 
     Returns:
         Decompressed byte string.
@@ -317,25 +320,29 @@ def packbits_decode(encoded: bytes, /, *, out: Any = None) -> bytes:
         b'\xaa\xaa\xaa\x80\x00*\xaa\xaa\xaa\xaa\x80\x00*"\xaa\xaa\xaa\xaa\xaa'
 
     """
-    del out  # unused
-    out = []
-    out_extend = out.extend
+    if out is None:
+        maxlen = -1
+    elif isinstance(out, (int, numpy.integer)):
+        maxlen = int(out)
+    else:
+        maxlen = memoryview(out).nbytes
+    result = bytearray()
+    size = len(encoded)
     i = 0
-    try:
-        while True:
-            n = ord(encoded[i : i + 1]) + 1
+    while i < size and (maxlen < 0 or len(result) < maxlen):
+        n = encoded[i] + 1
+        i += 1
+        if n > 129:
+            # replicate
+            result += encoded[i : i + 1] * (258 - n)
             i += 1
-            if n > 129:
-                # replicate
-                out_extend(encoded[i : i + 1] * (258 - n))
-                i += 1
-            elif n < 129:
-                # literal
-                out_extend(encoded[i : i + n])
-                i += n
-    except TypeError:
-        pass
-    return bytes(out)
+        elif n < 129:
+            # literal
+            result += encoded[i : i + n]
+            i += n
+    if maxlen >= 0:
+        del result[maxlen:]
+    return bytes(result)
 
 
 @overload
