@@ -37,7 +37,7 @@ many proprietary metadata formats.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.12.12
+:Version: 2027.1.1
 :DOI: `10.5281/zenodo.6795860 <https://doi.org/10.5281/zenodo.6795860>`_
 
 Quickstart
@@ -71,8 +71,8 @@ This revision was tested with the following requirements and dependencies
 (other versions may work):
 
 - `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.11, 3.15.3 64-bit
-- `Numpy <https://pypi.org/project/numpy>`_ 2.5.5
-- `Imagecodecs <https://pypi.org/project/imagecodecs/>`_ 2026.11.11
+- `Numpy <https://pypi.org/project/numpy>`_ 2.6.0
+- `Imagecodecs <https://pypi.org/project/imagecodecs/>`_ 2027.1.1
   (required for encoding or decoding LZW, JPEG, etc. compressed segments)
 - `Xarray <https://pypi.org/project/xarray>`_ 2026.12.0
   (required only for reading xarray DataArrays)
@@ -80,13 +80,32 @@ This revision was tested with the following requirements and dependencies
   (required for plotting)
 - `Lxml <https://pypi.org/project/lxml/>`_ 6.2.1
   (required only for validating and printing XML)
-- `Zarr <https://pypi.org/project/zarr/>`_ 3.4.2
+- `Zarr <https://pypi.org/project/zarr/>`_ 3.5.0
   (required only for using Zarr stores)
 - `Kerchunk <https://pypi.org/project/kerchunk/>`_ 0.2.10
   (required only for opening ReferenceFileSystem files)
 
 Revisions
 ---------
+
+2027.1.1
+
+- Work around Bio-Formats writing planar JPEG without correct subsampling.
+- Raise TiffFileError if decoded image segments have wrong sample count.
+- Require imagecodecs >= 2027.1.1 for JPEG XL (breaking).
+- Support JPEG XL extra samples.
+- Support byte range requests in Zarr stores (#339, #340).
+- Limit output size and memory usage of fallback PackBits decoder (#343).
+- Do not apply JPEG 2000 component transform to non-RGB images.
+- Work around NZAcquire storing RGB string inline in NDPI tag 65459 (#333).
+- Fix infinite loop iterating pages of circular IFD chain (#344).
+- Fix bit order writing bilevel images with contiguous samples (#342).
+- Fix bitspersample argument not passed to JPEG 2000 and JPEG XL encoders.
+- Fix data type of decoded image segments not matching page.
+- Fix TiffWriter.write modifying compressionargs argument.
+- Fix reading empty strings in NDPI tags.
+- Fix TiffTag.overwrite storing short strings inline in NDPI files.
+- Fix imshow of boolean RGB images.
 
 2026.12.12
 
