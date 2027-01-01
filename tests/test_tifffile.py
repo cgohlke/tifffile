@@ -1,6 +1,6 @@
 # test_tifffile.py
 
-# Copyright (c) 2008-2026, Christoph Gohlke
+# Copyright (c) 2008-2027, Christoph Gohlke
 # All rights reserved.
 #
 # Redistribution and use in source and binary forms, with or without
@@ -35,7 +35,7 @@
 
 """Unittests for the tifffile package.
 
-:Version: 2026.12.12
+:Version: 2027.1.1
 
 """
 
@@ -47,6 +47,7 @@ import contextlib
 import datetime
 import functools
 import glob
+import itertools
 import json
 import logging
 import math
@@ -317,6 +318,40 @@ else:
     except ImportError:
         ndtiff = None
         SKIP_NDTIFF = True
+
+
+requires_file = pytest.mark.skipif(SKIP_FILE, reason='file not available')
+requires_ram = pytest.mark.skipif(SKIP_LARGE, reason='data too large')
+requires_zarr = pytest.mark.skipif(SKIP_ZARR, reason='zarr not available')
+requires_dask = pytest.mark.skipif(SKIP_DASK, reason='dask not available')
+requires_http = pytest.mark.skipif(SKIP_HTTP, reason='http not available')
+
+
+def requires_codec(
+    *codecs: str, skip: str | None = None
+) -> pytest.MarkDecorator:
+    """Skip test if any codec is not available.
+
+    Also skip if ``skip`` is a truthy attribute of any codec.
+
+    """
+    if not codecs:
+        return pytest.mark.skipif(SKIP_CODECS, reason=REASON)
+    if SKIP_CODECS:
+        return pytest.mark.skip(reason='codecs not available')
+
+    missing: list[str] = []
+    for name in codecs:
+        codec = getattr(imagecodecs, name.upper())
+        if not codec.available or (
+            skip is not None and getattr(codec, skip, False)
+        ):
+            missing.append(name.upper())
+
+    return pytest.mark.skipif(
+        bool(missing),
+        reason=f'codec not available: {", ".join(missing)}',
+    )
 
 
 def config() -> str:
@@ -623,7 +658,7 @@ def test_issue_imread_kwargs_legacy() -> None:
             TiffFile(filename, pages=[1, 2])  # type: ignore[arg-type]
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_infinite_loop() -> None:
     """Test infinite loop reading more than two tags of same code in IFD."""
     # Reported by D. Hughes on 2019.7.26
@@ -635,10 +670,8 @@ def test_issue_infinite_loop() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_issue_jpeg_ia() -> None:
     """Test JPEG compressed intensity image with alpha channel."""
     # no extrasamples!
@@ -653,10 +686,8 @@ def test_issue_jpeg_ia() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_issue_jpeg_palette() -> None:
     """Test invalid JPEG compressed intensity image with palette."""
     # https://forum.image.sc/t/viv-and-avivator/45999/24
@@ -696,7 +727,7 @@ def test_issue_specific_pages() -> None:
         assert array_equal(image, data[1])
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_circular_ifd(caplog: pytest.LogCaptureFixture) -> None:
     """Test circular IFD logs error but is still readable."""
     filename = _file('Tiff-Library-4J/IFD struct/Circular E.tif')
@@ -708,7 +739,34 @@ def test_issue_circular_ifd(caplog: pytest.LogCaptureFixture) -> None:
         assert image[1, 1499, 1999, 2] == 110
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@pytest.mark.parametrize('target', [0, 1, 2])
+def test_issue_circular_ifd_iter(
+    caplog: pytest.LogCaptureFixture, target: int
+) -> None:
+    """Test iterating pages of circular IFD chain terminates."""
+    # https://github.com/cgohlke/tifffile/issues/344
+    data = random_data(numpy.uint8, (3, 16, 16))
+    with TempFileName(f'issue_circular_ifd_iter_{target}') as filename:
+        imwrite(filename, data, photometric='minisblack', metadata=None)
+        with TiffFile(filename, mode='r+') as tif:
+            pos = tif.pages.next_page_offset
+            assert pos is not None
+            offset = tif.pages[target].offset
+            tif.filehandle.seek(pos)
+            tif.filehandle.write(struct.pack('<I', offset))
+        with TiffFile(filename) as tif:
+            # a few duplicate pages may be returned before detection
+            assert 3 <= len(list(itertools.islice(tif.pages, 20))) < 10
+            assert 'invalid circular reference' in caplog.text
+            assert len(tif.pages) == 3
+            with pytest.raises(IndexError):
+                tif.pages[3]
+        with TiffFile(filename) as tif:
+            assert len(tif.pages) == 3
+            assert_array_equal(tif.asarray(), data)
+
+
+@requires_file
 def test_issue_bad_description(caplog: pytest.LogCaptureFixture) -> None:
     """Test page.description is empty when ImageDescription is not ASCII."""
     # ImageDescription is not ASCII but bytes
@@ -720,7 +778,7 @@ def test_issue_bad_description(caplog: pytest.LogCaptureFixture) -> None:
     assert 'coercing invalid ASCII to bytes' in caplog.text
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_bad_ascii(caplog: pytest.LogCaptureFixture) -> None:
     """Test coerce invalid ASCII to bytes."""
     # ImageID is not ASCII but bytes
@@ -758,7 +816,8 @@ def test_issue_sampleformat_default() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_issue_palette_with_extrasamples() -> None:
     """Test read palette with extra samples."""
     # https://github.com/python-pillow/Pillow/issues/1597
@@ -785,7 +844,8 @@ def test_issue_palette_with_extrasamples() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_issue_incorrect_rowsperstrip_count() -> None:
     """Test read incorrect count for rowsperstrip; bitspersample = 4."""
     # https://github.com/python-pillow/Pillow/issues/1544
@@ -810,7 +870,7 @@ def test_issue_incorrect_rowsperstrip_count() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_extra_strips(caplog: pytest.LogCaptureFixture) -> None:
     """Test read extra strips."""
     # https://github.com/opencv/opencv/issues/17054
@@ -832,7 +892,7 @@ def test_issue_extra_strips(caplog: pytest.LogCaptureFixture) -> None:
     assert 'incorrect StripByteCounts count' in caplog.text
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_no_bytecounts(caplog: pytest.LogCaptureFixture) -> None:
     """Test read no bytecounts."""
     filename = _file('bad/img2_corrupt.tif')
@@ -853,7 +913,8 @@ def test_issue_no_bytecounts(caplog: pytest.LogCaptureFixture) -> None:
     assert 'invalid page offset 808333686' in caplog.text
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_issue_missing_eoi_in_strips() -> None:
     """Test read LZW strips without EOI."""
     # 256x256 uint16, lzw, imagej
@@ -894,7 +955,7 @@ def test_issue_missing_eoi_in_strips() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_imagej_grayscalemode() -> None:
     """Test read ImageJ grayscale mode RGB image."""
     # https://github.com/cgohlke/tifffile/issues/6
@@ -976,7 +1037,7 @@ def test_issue_valueoffset(byteorder: Literal['>', '<']) -> None:
             assert tag.valuebytecount == 4
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_pages_number() -> None:
     """Test number of pages."""
     filename = _file('tifffile/100000_pages.tif')
@@ -1206,7 +1267,8 @@ def test_issue_pathlib() -> None:
         assert im[9, 256, 256] == 135
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_issue_lzw_corrupt() -> None:
     """Test decode corrupted LZW segment raises RuntimeError."""
     # reported by S Richter on 2020.2.17
@@ -1281,7 +1343,7 @@ def test_issue_write_separated() -> None:
             assert array_equal(page.asarray(), extrasample)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_mmap() -> None:
     """Test read from mmap object with no readinto function.."""
     filename = _file('OME/bioformats-artificial/4D-series.ome.tiff')
@@ -1291,7 +1353,7 @@ def test_issue_mmap() -> None:
         mm.close()
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_micromanager(caplog: pytest.LogCaptureFixture) -> None:
     """Test fallback to ImageJ metadata if OME series fails."""
     # https://github.com/cgohlke/tifffile/issues/54
@@ -1368,10 +1430,8 @@ def test_issue_imagej_singlet_dimensions() -> None:
             )
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_issue_cr2_ojpeg() -> None:
     """Test read OJPEG image from CR2."""
     # https://github.com/cgohlke/tifffile/issues/75
@@ -1422,10 +1482,8 @@ def test_issue_cr2_ojpeg() -> None:
         assert_aszarr_method(page, data)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_issue_ojpeg_preview() -> None:
     """Test read JPEGInterchangeFormat from RAW image."""
     # https://github.com/cgohlke/tifffile/issues/93
@@ -1464,10 +1522,8 @@ def test_issue_ojpeg_preview() -> None:
             data = page.asarray()
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_issue_arw(caplog: pytest.LogCaptureFixture) -> None:
     """Test read Sony ARW RAW image."""
     # https://github.com/cgohlke/tifffile/issues/95
@@ -1609,7 +1665,8 @@ def test_issue_svs_doubleheader() -> None:
     }
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_issue_packbits_dtype() -> None:
     """Test read and efficiently write PackBits compressed int16 image."""
     # https://github.com/blink1073/tifffile/issues/61
@@ -1653,7 +1710,8 @@ def test_issue_packbits_dtype() -> None:
         assert_aszarr_method(tif, data)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_issue_predictor_byteorder() -> None:
     """Test read big-endian uint32 RGB with horizontal predictor."""
     filename = _file('issues/flower-rgb-contig-32_msb_zip_predictor.tiff')
@@ -1676,7 +1734,8 @@ def test_issue_predictor_byteorder() -> None:
         assert_aszarr_method(tif, data)
 
 
-@pytest.mark.skipif(SKIP_ZARR or SKIP_DASK, reason=REASON)
+@requires_zarr
+@requires_dask
 @pytest.mark.parametrize('truncate', [False, True])
 @pytest.mark.parametrize('chunkmode', [0, 2])
 def test_issue_dask_multipage(*, truncate: bool, chunkmode: int) -> None:
@@ -1697,7 +1756,8 @@ def test_issue_dask_multipage(*, truncate: bool, chunkmode: int) -> None:
             assert array_equal(data, daskarray)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
 @pytest.mark.parametrize('chunkmode', [0, 2])
 def test_issue_zarr_store_closed(chunkmode: int) -> None:
     """Test Zarr store filehandle is open when reading from unloaded pages."""
@@ -1725,7 +1785,9 @@ def test_issue_zarr_store_closed(chunkmode: int) -> None:
     assert array_equal(chunk, data)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_zarr
+@requires_codec()
 @pytest.mark.parametrize('chunkmode', [0, 2])
 def test_issue_zarr_store_multifile_closed(chunkmode: int) -> None:
     """Test Zarr store can read from closed files."""
@@ -1741,9 +1803,8 @@ def test_issue_zarr_store_multifile_closed(chunkmode: int) -> None:
     assert array_equal(chunk, data[32:35, 3:7, :, 31:-31, 33:-33])
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.LZW.available, reason=REASON
-)
+@requires_file
+@requires_codec('lzw')
 def test_issue_read_from_closed_file() -> None:
     """Test read from closed file handles."""
     filename = _file('OME/tubhiswt-4D-lzw/tubhiswt_C0_T0.ome.tif')
@@ -1775,9 +1836,8 @@ def test_issue_read_from_closed_file() -> None:
         assert count > 0
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.PNG.available, reason=REASON
-)
+@requires_file
+@requires_codec('png')
 def test_issue_filesequence_categories() -> None:
     """Test FileSequence with categories."""
     # https://github.com/cgohlke/tifffile/issues/76
@@ -1801,7 +1861,7 @@ def test_issue_filesequence_categories() -> None:
         assert data[1, 0, 1, 100, 100] == 353
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_filesequence_file_parameter() -> None:
     """Test FileSequence.asarray with 'file' parameter removed in 2022.4.22."""
     # https://github.com/bluesky/tiled/pull/97
@@ -1815,7 +1875,7 @@ def test_issue_filesequence_file_parameter() -> None:
             assert array_equal(tiffs.asarray(file=1), imread(files[1]))
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_imagej_prop() -> None:
     """Test read and write ImageJ prop metadata type."""
     # https://github.com/cgohlke/tifffile/issues/103
@@ -1855,7 +1915,7 @@ def test_issue_imagej_prop() -> None:
         assert array_equal(image, data)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_missing_dataoffset(caplog: pytest.LogCaptureFixture) -> None:
     """Test read file with missing data offset."""
     filename = _file('gdal/bigtiff_header_extract.tif')
@@ -1873,7 +1933,7 @@ def test_issue_missing_dataoffset(caplog: pytest.LogCaptureFixture) -> None:
             tif.asarray()
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_imagej_metadatabytecounts() -> None:
     """Test read ImageJ file with many IJMetadataByteCounts."""
     # https://github.com/cgohlke/tifffile/issues/111
@@ -1885,7 +1945,7 @@ def test_issue_imagej_metadatabytecounts() -> None:
         assert isinstance(page.tags['IJMetadata'].value, dict)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_description_bytes() -> None:
     """Test read file with imagedescription bytes."""
     # https://github.com/cgohlke/tifffile/issues/112
@@ -1937,10 +1997,8 @@ def test_issue_imagej_colormap() -> None:
             assert array_equal(tif.pages.first.colormap, colormap)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.WEBP.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('webp')
 @pytest.mark.parametrize('name', ['tile', 'strip'])
 def test_issue_webp_rgba(name: str, caplog: pytest.LogCaptureFixture) -> None:
     """Test read WebP segments with missing alpha channel."""
@@ -1954,10 +2012,9 @@ def test_issue_webp_rgba(name: str, caplog: pytest.LogCaptureFixture) -> None:
         assert f'corrupted {name}' not in caplog.text
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_ZARR or SKIP_CODECS or not imagecodecs.WEBP.available,
-    reason=REASON,
-)
+@requires_file
+@requires_zarr
+@requires_codec('webp')
 def test_issue_webp_fsspec() -> None:
     """Test read WebP segments with missing alpha channel via fsspec."""
     filename = _file('issues/CMU-1-Small-Region.tile.webp.tiff')
@@ -1977,7 +2034,8 @@ def test_issue_webp_fsspec() -> None:
         assert array_equal(zobj[:], data)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
 def test_issue_tiffslide() -> None:
     """Test no ValueError when closing TiffSlide with Zarr group."""
     # https://github.com/bayer-science-for-a-better-life/tiffslide/issues/25
@@ -1990,7 +2048,7 @@ def test_issue_tiffslide() -> None:
         assert arr.shape == (256, 256, 3)
 
 
-@pytest.mark.skipif(SKIP_ZARR, reason=REASON)
+@requires_zarr
 def test_issue_xarray() -> None:
     """Test read Zarr store with fsspec and xarray."""
     xarray = pytest.importorskip('xarray')
@@ -2037,7 +2095,7 @@ def test_issue_xarray() -> None:
                 del dataset
 
 
-@pytest.mark.skipif(SKIP_ZARR, reason=REASON)
+@requires_zarr
 def test_issue_xarray_multiscale() -> None:
     """Test read multiscale Zarr store with fsspec and xarray."""
     xarray = pytest.importorskip('xarray')
@@ -2134,7 +2192,7 @@ def test_issue_invalid_resolution(resolution: tuple[int, int]) -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_indexing() -> None:
     """Test indexing methods."""
     filename = _file('tifffile/multiscene_pyramidal.ome.tif')
@@ -2239,7 +2297,7 @@ def test_issue_shaped_metadata() -> None:
             assert meta[1]['number'] == 42
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_uic_dates(caplog: pytest.LogCaptureFixture) -> None:
     """Test read MetaMorph STK metadata with invalid julian dates."""
     # https://github.com/cgohlke/tifffile/issues/129
@@ -2281,7 +2339,7 @@ def test_issue_subfiletype_zero() -> None:
             )
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_imagej_zct_order(caplog: pytest.LogCaptureFixture) -> None:
     """Test read ImageJ hyperstack with non-TZC order."""
     # https://forum.image.sc/t/69430
@@ -2309,7 +2367,7 @@ def test_issue_imagej_zct_order(caplog: pytest.LogCaptureFixture) -> None:
         assert array_equal(series.asarray(), data)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_fei_sfeg_metadata() -> None:
     """Test read FEI_SFEG metadata."""
     # https://github.com/cgohlke/tifffile/pull/141
@@ -2322,7 +2380,7 @@ def test_issue_fei_sfeg_metadata() -> None:
         assert fei['System']['DisplayHeight'] == 0.324
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_resolution() -> None:
     """Test consistency of reading and writing resolution."""
     resolution = (4294967295 / 3904515723, 4294967295 / 1952257861)  # 1.1, 2.2
@@ -2458,7 +2516,7 @@ def test_issue_resolution() -> None:
             assert page.get_resolution(RESUNIT.INCH) == (100.0, 100.0)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_resolutionunit() -> None:
     """Test write resolutionunit defaults."""
     # https://github.com/cgohlke/tifffile/issues/145
@@ -2494,7 +2552,8 @@ def test_issue_resolutionunit() -> None:
             assert page.resolution == (1, 1)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_issue_ome_jpeg_colorspace() -> None:
     """Test colorspace of JPEG segments encoded by BioFormats."""
     # https://forum.image.sc/t/69862
@@ -2511,7 +2570,7 @@ def test_issue_ome_jpeg_colorspace() -> None:
         assert tuple(series.asarray()[800, 200]) == (207, 166, 198)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_imagej_compressed() -> None:
     """Test read ImageJ hyperstack with compression."""
     # regression in tifffile 2022.7.28
@@ -2533,7 +2592,8 @@ def test_issue_imagej_compressed() -> None:
         assert series.asarray()[59, 1, 55, 87] == 5643
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_issue_jpeg_rgb() -> None:
     """Test write JPEG compression in RGB mode."""
     # https://github.com/cgohlke/tifffile/issues/146
@@ -2559,7 +2619,31 @@ def test_issue_jpeg_rgb() -> None:
         assert array_equal(image, imagecodecs.imread(filename))
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_codec()
+def test_issue_alt_jpeg() -> None:
+    """Test read JPEG compressed RGB image with ALT_JPEG code 33007."""
+    data = random_data(numpy.uint8, (32, 31, 3))
+    with TempFileName('issue_alt_jpeg') as filename:
+        imwrite(
+            filename,
+            data,
+            photometric='rgb',
+            subsampling=(1, 1),
+            compression='jpeg',
+            compressionargs={'level': 95, 'outcolorspace': 'rgb'},
+        )
+        with TiffFile(filename, mode='r+') as tif:
+            page = tif.pages.first
+            assert page.compression == COMPRESSION.JPEG
+            expected = page.asarray()
+            page.tags[259].overwrite(COMPRESSION.ALT_JPEG)
+        with TiffFile(filename) as tif:
+            page = tif.pages.first
+            assert page.compression == COMPRESSION.ALT_JPEG
+            assert array_equal(page.asarray(), expected)
+
+
+@requires_file
 def test_issue_imread_out() -> None:
     """Test imread supports out argument."""
     # https://github.com/cgohlke/tifffile/issues/147
@@ -2752,7 +2836,7 @@ def test_issue_iterator_recursion() -> None:
         assert os.path.exists(filename)
 
 
-@pytest.mark.skipif(SKIP_CODECS, reason=REASON)
+@requires_codec()
 def test_issue_predictor_floatx2() -> None:
     """Test floatx2 predictor."""
     # https://github.com/cgohlke/tifffile/issues/167
@@ -2774,7 +2858,7 @@ def test_issue_predictor_floatx2() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_CODECS, reason=REASON)
+@requires_codec()
 def test_issue_predictor_deltax2() -> None:
     """Test deltax2 predictor."""
     # https://github.com/cgohlke/tifffile/issues/167
@@ -2797,7 +2881,7 @@ def test_issue_predictor_deltax2() -> None:
         #     assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_CODECS, reason=REASON)
+@requires_codec()
 @pytest.mark.parametrize('compression', ['none', 'packbits', 'zlib', 'lzw'])
 @pytest.mark.parametrize('predictor', ['none', 'horizontal'])
 @pytest.mark.parametrize('samples', [0, 1, 3])
@@ -2872,10 +2956,8 @@ def test_issue_extratags_filter() -> None:
             assert tags[266].value == 1
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_issue_invalid_predictor(caplog: pytest.LogCaptureFixture) -> None:
     """Test decoding JPEG compression with invalid predictor tag."""
     filename = _file('issues/invalid_predictor.tiff')
@@ -2888,7 +2970,8 @@ def test_issue_invalid_predictor(caplog: pytest.LogCaptureFixture) -> None:
         assert data.shape == (1275, 1650, 4)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_issue_ome_missing_frames() -> None:
     """Test read OME TIFF with missing pages at end."""
     # https://github.com/cgohlke/tifffile/issues/199
@@ -2937,7 +3020,7 @@ def test_issue_maxworkers() -> None:
         assert min(32, cpu_count + 4) == TIFF.MAXIOWORKERS
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_logging_filter(caplog: pytest.LogCaptureFixture) -> None:
     """Test raise an error by filtering logging messages."""
     # https://github.com/cgohlke/tifffile/issues/216
@@ -2964,7 +3047,7 @@ def test_issue_logging_filter(caplog: pytest.LogCaptureFixture) -> None:
     assert 'invalid value offset' in caplog.text
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_wrong_shape(caplog: pytest.LogCaptureFixture) -> None:
     """Test rewritten file with wrong shape in metadata."""
     # https://github.com/Kitware/UPennContrast/issues/491
@@ -3088,7 +3171,7 @@ def test_issue_non_volumetric() -> None:
             assert page.shape == data.shape
 
 
-@pytest.mark.skipif(SKIP_ZARR, reason=REASON)
+@requires_zarr
 def test_issue_truncated_tileoffsets(caplog: pytest.LogCaptureFixture) -> None:
     """Test reading truncated tile offsets and bytecounts."""
     # https://github.com/cgohlke/tifffile/issues/227
@@ -3134,7 +3217,7 @@ def test_issue_buffersize(buffersize: int, tile: int) -> None:
     assert array_equal(im, data)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_ideas(caplog: pytest.LogCaptureFixture) -> None:
     """Test reading invalid TIFF produced by IDEAS."""
     # https://forum.image.sc/t/96103
@@ -3154,7 +3237,7 @@ def test_issue_ideas(caplog: pytest.LogCaptureFixture) -> None:
         assert array_equal(page.asarray(), series.asarray())
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_nodata_invalid(caplog: pytest.LogCaptureFixture) -> None:
     """Test read GeoTIFF with invalid nodata."""
     filename = _file('GeoTIFF/nodata_corrupted.tiff')
@@ -3187,7 +3270,8 @@ def test_issue_nodata_invalid(caplog: pytest.LogCaptureFixture) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_CODECS or SKIP_FILE, reason=REASON)
+@requires_file
+@requires_codec()
 def test_issue_tag_readfunc(caplog: pytest.LogCaptureFixture) -> None:
     """Test allow tag reader functions to fail."""
     # file has an OlympusSIS tag, which is pointing to invalid structure
@@ -3202,14 +3286,7 @@ def test_issue_tag_readfunc(caplog: pytest.LogCaptureFixture) -> None:
         assert data[166, 290, 2] == 255
 
 
-@pytest.mark.skipif(
-    SKIP_CODECS
-    or not imagecodecs.JPEG8.available
-    or not imagecodecs.JPEG2K.available
-    or not imagecodecs.JPEGXL.available
-    or imagecodecs.JPEG8.legacy,
-    reason=REASON,
-)
+@requires_codec('jpeg', 'jpeg2k', 'jpegxl', skip='legacy')
 def test_issue_jpeg_bitspersample() -> None:
     """Test write JPEG with many bitpersample."""
     # https://github.com/cgohlke/tifffile/pull/265
@@ -3288,6 +3365,200 @@ def test_issue_jpeg_bitspersample() -> None:
             assert array_equal(tif.series[4].asarray(), data12)
 
             assert__str__(tif)
+
+
+@requires_codec('jpeg2k', 'jpegxl')
+@pytest.mark.parametrize('codec', ['jpeg2k', 'jpegxl'])
+def test_issue_bitspersample_codestream(codec: str) -> None:
+    """Test bitspersample argument is passed to image codec."""
+    data = random_data(numpy.uint16, (32, 48)) >> 4
+    info = getattr(imagecodecs, codec + '_info')
+    compression = {'jpeg2k': 'jpeg2000', 'jpegxl': 'jpegxl'}[codec]
+    # TIFF tag, compressionargs, codestream
+    for bps, args, expected in (
+        (12, None, 12),
+        (None, {'bitspersample': 12}, 12),
+        (16, {'bitspersample': 12}, 12),
+        (None, None, 16),
+    ):
+        with BytesIO() as fh:
+            imwrite(
+                fh,
+                data,
+                compression=compression,
+                compressionargs=args,
+                bitspersample=bps,
+            )
+            fh.seek(0)
+            with TiffFile(fh) as tif:
+                page = tif.pages.first
+                assert page.bitspersample == (bps or expected)
+                fh.seek(page.dataoffsets[0])
+                segment = fh.read(page.databytecounts[0])
+                assert info(segment)['bitspersample'] == expected
+                assert_array_equal(page.asarray(), data)
+
+
+@requires_codec('jpeg2k')
+def test_issue_compressionargs_modified() -> None:
+    """Test write does not modify compressionargs."""
+    data = random_data(numpy.uint8, (32, 48))
+    compressionargs = {'level': 80}
+    with BytesIO() as fh:
+        imwrite(
+            fh,
+            data,
+            compression='jpeg2000',
+            compressionargs=compressionargs,
+        )
+    assert compressionargs == {'level': 80}
+
+
+@requires_codec('jpeg2k')
+@requires_zarr
+def test_issue_codestream_precision() -> None:
+    """Test read 8-bit JPEG 2000 codestream in 16-bit TIFF."""
+    data = random_data(numpy.uint8, (32, 48))
+    encoded = imagecodecs.jpeg2k_encode(data, codecformat='j2k')
+    with BytesIO() as fh:
+        imwrite(
+            fh,
+            iter([bytes(encoded)]),
+            shape=data.shape,
+            dtype=numpy.uint16,
+            rowsperstrip=32,
+            compression='jpeg2000',
+        )
+        fh.seek(0)
+        with TiffFile(fh) as tif:
+            page = tif.pages.first
+            assert page.dtype == numpy.uint16
+            segment = next(page.segments())[0]
+            assert segment is not None
+            assert segment.dtype == numpy.uint16
+            assert_array_equal(page.asarray(), data)
+            with page.aszarr() as store:
+                assert_array_equal(zarr.open(store, mode='r')[:], data)
+
+
+@requires_codec('jpeg2k')
+@pytest.mark.parametrize('photometric', ['rgb', 'ycbcr', 'minisblack'])
+def test_issue_jpeg2k_mct(photometric: str) -> None:
+    """Test JPEG 2000 component transform is applied to RGB only."""
+    data = random_data(numpy.uint8, (32, 48, 3))
+    with BytesIO() as fh:
+        imwrite(
+            fh,
+            data,
+            photometric=photometric,
+            planarconfig='contig',
+            compression='jpeg2000',
+        )
+        fh.seek(0)
+        with TiffFile(fh) as tif:
+            page = tif.pages.first
+            fh.seek(page.dataoffsets[0])
+            segment = fh.read(page.databytecounts[0])
+            mct = imagecodecs.jpeg2k_info(segment)['mct']
+            assert mct == (photometric == 'rgb')
+            assert_array_equal(page.asarray(), data)
+
+
+@requires_codec('jpegxl')
+@pytest.mark.parametrize('tile', [None, (16, 16)])
+@pytest.mark.parametrize(
+    ('photometric', 'samples', 'extrasamples', 'color', 'channels'),
+    [
+        ('minisblack', 1, None, 1, ()),
+        ('minisblack', 2, None, 1, ('OPTIONAL',)),
+        ('minisblack', 2, (2,), 1, ('ALPHA',)),
+        ('minisblack', 3, None, 1, ('OPTIONAL',) * 2),
+        ('minisblack', 5, None, 1, ('OPTIONAL',) * 4),
+        ('rgb', 3, None, 3, ()),
+        ('rgb', 4, None, 3, ('ALPHA',)),
+        ('rgb', 4, (0,), 3, ('OPTIONAL',)),
+        ('rgb', 5, None, 3, ('OPTIONAL',) * 2),
+        ('rgb', 5, (2, 0), 3, ('ALPHA', 'OPTIONAL')),
+        ('ycbcr', 3, None, 1, ('OPTIONAL',) * 2),
+        ('linear_raw', 3, None, 3, ()),
+    ],
+)
+def test_issue_jpegxl_extrasamples(
+    photometric: str,
+    samples: int,
+    extrasamples: tuple[int, ...] | None,
+    color: int,
+    channels: tuple[str, ...],
+    tile: tuple[int, int] | None,
+) -> None:
+    """Test write JPEG XL with contiguous extra samples."""
+    data = random_data(numpy.uint8, (35, 48, samples))
+    if samples == 1:
+        data = data[..., 0]
+    with BytesIO() as fh:
+        imwrite(
+            fh,
+            data,
+            photometric=photometric,
+            planarconfig=None if samples == 1 else 'contig',
+            extrasamples=extrasamples,
+            tile=tile,
+            compression='jpegxl',
+        )
+        fh.seek(0)
+        with TiffFile(fh) as tif:
+            page = tif.pages.first
+            assert page.samplesperpixel == samples
+            fh.seek(page.dataoffsets[0])
+            info = imagecodecs.jpegxl_info(fh.read(page.databytecounts[0]))
+            assert info['frames'] == 1
+            assert tuple(c.name for c in info['extrachannels']) == channels
+            assert color + len(channels) == samples
+            assert_array_equal(page.asarray(), data)
+
+
+@requires_codec('jpegxl')
+@pytest.mark.parametrize('samples', [1, 2, 3])
+def test_issue_jpegxl_volumetric(samples: int) -> None:
+    """Test write JPEG XL compressed volumetric tiles."""
+    data = random_data(numpy.uint8, (8, 32, 48, samples))
+    if samples == 1:
+        data = data[..., 0]
+    with BytesIO() as fh:
+        imwrite(
+            fh,
+            data,
+            photometric='rgb' if samples == 3 else 'minisblack',
+            planarconfig=None if samples == 1 else 'contig',
+            volumetric=True,
+            tile=(4, 16, 16),
+            compression='jpegxl',
+        )
+        fh.seek(0)
+        assert_array_equal(imread(fh), data)
+
+
+@requires_codec('jpegxl')
+@pytest.mark.parametrize('samples', [2, 4])
+def test_issue_jpegxl_stripped_alpha(samples: int) -> None:
+    """Test read JPEG XL segment with missing opaque alpha channel."""
+    data = random_data(numpy.uint16, (32, 48, samples))
+    data[..., -1] = 65535
+    encoded = imagecodecs.jpegxl_encode(data[..., :-1].squeeze().copy())
+    with BytesIO() as fh:
+        imwrite(
+            fh,
+            iter([bytes(encoded)]),
+            shape=data.shape,
+            dtype=data.dtype,
+            photometric='rgb' if samples == 4 else 'minisblack',
+            planarconfig='contig',
+            extrasamples=['unassalpha'],
+            rowsperstrip=32,
+            compression='jpegxl',
+        )
+        fh.seek(0)
+        assert_array_equal(imread(fh), data)
 
 
 def test_issue_ometiff_modulo() -> None:
@@ -3378,7 +3649,7 @@ def test_issue_planarconfig_invalid() -> None:
                 page.asarray()
 
 
-@pytest.mark.skipif(SKIP_CODECS, reason=REASON)
+@requires_codec()
 @pytest.mark.parametrize('compression', [None, 'lzw'])
 def test_issue_truncated_strip(
     caplog: pytest.LogCaptureFixture, compression: str | None
@@ -3413,7 +3684,7 @@ def test_issue_strip_offset_past_eof(caplog: pytest.LogCaptureFixture) -> None:
         assert array_equal(image[32:], data[32:])
 
 
-@pytest.mark.skipif(SKIP_CODECS, reason=REASON)
+@requires_codec()
 @pytest.mark.parametrize('compression', [None, 'zlib'])
 def test_issue_strip_bytecount_zero(
     caplog: pytest.LogCaptureFixture, compression: str | None
@@ -3465,7 +3736,7 @@ def test_issue_write_tuple_iter_empty_segment(
         assert array_equal(image[32:], data[2])
 
 
-@pytest.mark.skipif(SKIP_ZARR, reason=REASON)
+@requires_zarr
 def test_issue_fillvalue_sparse() -> None:
     """Test fillvalue argument fills empty segments."""
     data = random_data(numpy.uint8, (3, 16, 16))
@@ -3499,7 +3770,7 @@ def test_issue_fillvalue_sparse() -> None:
         assert array_equal(imread(filename, fillvalue=255), image)
 
 
-@pytest.mark.skipif(SKIP_ZARR, reason=REASON)
+@requires_zarr
 def test_issue_fillvalue_missing_pages(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -3609,7 +3880,7 @@ def test_issue_none_str(arg: str | int | None) -> None:
         assert imread(filename).shape == (27, 23)
 
 
-@pytest.mark.skipif(SKIP_ZARR, reason=REASON)
+@requires_zarr
 @pytest.mark.parametrize('shape', [(1, 1), (2, 1), (1, 2)])
 def test_issue_zarr_shape_one(shape: tuple[int, ...]) -> None:
     """Test read images with dimension size one with zarr."""
@@ -3635,7 +3906,7 @@ def test_issue_not_binary() -> None:
                 imread(fh)  # type: ignore[arg-type]
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_dcp() -> None:
     """Test read DNG DCP file."""
     # https://github.com/cgohlke/tifffile/issues/306
@@ -3649,7 +3920,7 @@ def test_issue_dcp() -> None:
         assert tif.asarray().shape == (0, 0)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_shaped_pyramid() -> None:
     """Test read shaped pyramid TIFF file."""
     # https://github.com/cgohlke/tifffile/issues/286
@@ -3679,7 +3950,7 @@ def test_issue_shaped_pyramid() -> None:
         assert len(series.levels) == 8
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_tvips_pixelsize() -> None:
     """Test read TVIPS PixelSize is nm."""
     # https://github.com/cgohlke/tifffile/issues/319
@@ -3697,7 +3968,7 @@ def test_issue_tvips_pixelsize() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_issue_incompatible_keyframe() -> None:
     """Test read ImageJ with incompatible frames."""
     # https://github.com/ome/bioformats/issues/4426
@@ -3717,7 +3988,7 @@ def test_issue_incompatible_keyframe() -> None:
         assert series[1].asarray().dtype == numpy.uint16
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 @pytest.mark.parametrize('samples', [1, 3])
 def test_issue_linearraw(samples: int) -> None:
     """Test write LINEAR_RAW images without extrasamples."""
@@ -3742,7 +4013,7 @@ def test_issue_linearraw(samples: int) -> None:
         assert page.asarray().shape == (27, 23, samples)[: 2 + (samples > 1)]
 
 
-@pytest.mark.skipif(SKIP_CODECS, reason=REASON)
+@requires_codec()
 @pytest.mark.parametrize('predictor', [False, True])
 def test_issue_deflate_last_strip_extra_rows(*, predictor: bool) -> None:
     """Test read Deflate strips where last strip has more rows than image."""
@@ -3766,7 +4037,44 @@ def test_issue_deflate_last_strip_extra_rows(*, predictor: bool) -> None:
             assert_array_equal(page.asarray(), data[:40])
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_codec()
+@pytest.mark.parametrize('samples', [2, 3])
+@pytest.mark.parametrize('width', [8, 13])
+@pytest.mark.parametrize(
+    'kwargs',
+    [{}, {'compression': 'zlib'}, {'rowsperstrip': 7}, {'tile': (16, 16)}],
+    ids=['none', 'zlib', 'rowsperstrip', 'tile'],
+)
+def test_issue_bilevel_contig(
+    kwargs: dict[str, Any], width: int, samples: int
+) -> None:
+    """Test write bilevel images with contiguous samples."""
+    # https://github.com/cgohlke/tifffile/issues/342
+    data = random_data(numpy.uint8, (20, width, samples)) > 127
+    buf = BytesIO()
+    imwrite(
+        buf,
+        data,
+        photometric='rgb' if samples == 3 else 'minisblack',
+        planarconfig='contig',
+        metadata=None,
+        **kwargs,
+    )
+    buf.seek(0)
+    with TiffFile(buf) as tif:
+        page = tif.pages.first
+        assert page.bitspersample == 1
+        assert page.samplesperpixel == samples
+        if not kwargs:
+            packed = numpy.packbits(data.reshape((20, -1)), axis=-1)
+            assert page.databytecounts == (packed.size,)
+            tif.filehandle.seek(page.dataoffsets[0])
+            assert tif.filehandle.read(packed.size) == packed.tobytes()
+        assert_array_equal(page.asarray(), data)
+
+
+@requires_file
+@requires_codec()
 def test_issue_ccittfax4() -> None:
     """Test read CCITT_T6 compression."""
     # https://github.com/cgohlke/imagecodecs/issues/167
@@ -4313,9 +4621,7 @@ class TestExceptions:
         with pytest.raises(ValueError):
             imread(filename, mode='no')  # type: ignore[call-overload]
 
-    @pytest.mark.skipif(
-        SKIP_CODECS or not imagecodecs.LERC.available, reason=REASON
-    )
+    @requires_codec('lerc')
     def test_lerc_compression(self, filename: str) -> None:
         # invalid LERC compression
         with pytest.raises(ValueError):
@@ -4327,14 +4633,14 @@ class TestExceptions:
                 compressionargs={'compression': 'jpeg'},
             )
 
-    @pytest.mark.skipif(SKIP_FILE, reason=REASON)
+    @requires_file
     def test_sequence_imread_dtype(self) -> None:
         # dtype argument is deprecated
         files = _files('tifffile/temp_C001T00*.tif')
         with pytest.raises(TypeError):
             imread(files, dtype=numpy.float64)
 
-    @pytest.mark.skipif(SKIP_FILE, reason=REASON)
+    @requires_file
     def test_filesequence_dtype(self) -> None:
         # dtype argument is deprecated
         files = _files('tifffile/temp_C001T00*.tif')
@@ -4457,7 +4763,7 @@ def test_class_filecache() -> None:
         handles[0].close()
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_class_tifftag_astuple() -> None:
     """Test TiffTag.astuple method."""
     filename = _file('imagej/IJMetadata.tif')
@@ -4631,10 +4937,9 @@ def test_class_tifftag_overwrite(
             assert_valid_tiff(filename)
 
 
-@pytest.mark.skipif(
-    SKIP_LARGE or SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_ram
+@requires_codec('jpeg')
 def test_class_tifftag_overwrite_ndpi() -> None:
     """Test TiffTag.overwrite method on 64-bit NDPI file."""
     filename = _file('HamamatsuNDPI/103680x188160.ndpi')
@@ -5473,7 +5778,7 @@ def test_class_tiledsequence_invalid(axestiled: Any) -> None:
         TiledSequence((2, 3), (4, 5), axestiled=axestiled)
 
 
-@pytest.mark.skipif(SKIP_ZARR, reason=REASON)
+@requires_zarr
 def test_class_tiffseries() -> None:
     """Test TiffSeries container and squeeze behavior."""
     data = RNG.integers(0, 2**8, (1, 3, 1, 32, 33, 1), numpy.uint8)
@@ -5774,7 +6079,7 @@ def test_pages_delete_erase_readonly_error() -> None:
                 tif.pages.first.delete(erase=True)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_pages_delete_ndpi() -> None:
     """Test deleting macro image from NDPI file."""
     filename = _file('HamamatsuNDPI/hamamatsu_5-layers.ndpi')
@@ -5847,7 +6152,8 @@ def test_pages_delete_ndpi() -> None:
         assert tif.filehandle.read(jpeg[1]) == bytes(jpeg[1])
 
 
-@pytest.mark.skipif(SKIP_LARGE or SKIP_FILE, reason=REASON)
+@requires_file
+@requires_ram
 def test_pages_delete_ndpi_large() -> None:
     """Test deleting macro image from NDPI file > 4GB."""
     filename = _file('HamamatsuNDPI/103680x188160.ndpi')
@@ -7276,7 +7582,8 @@ def test_func_pformat_xml() -> None:
     )
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_func_lsm2bin(capsys: pytest.CaptureFixture[str]) -> None:
     """Test lsm2bin function."""
     # Convert LSM to BIN
@@ -7686,6 +7993,29 @@ def test_func_packbits_decode(data: int) -> None:
     assert packbits_decode(compressed) == bytes(uncompressed)
 
 
+def test_func_packbits_decode_maxlen() -> None:
+    """Test fallback PackBits decoder limits output size to out."""
+    # https://github.com/cgohlke/tifffile/issues/343
+    from tifffile._imagecodecs import packbits_decode
+
+    encoded = b'\x81\x00' * 10000  # 1280000 zeros
+    assert packbits_decode(encoded, out=100) == bytes(100)
+    assert packbits_decode(encoded, out=numpy.int64(200)) == bytes(200)
+    assert packbits_decode(encoded, out=0) == b''
+    assert packbits_decode(encoded, out=bytearray(100)) == bytes(100)
+    assert packbits_decode(b'\x02123', out=2) == b'12'
+    assert packbits_decode(b'\x02123', out=10) == b'123'
+
+    # import tracemalloc
+    # tracemalloc.start()
+    # try:
+    #     packbits_decode(encoded, out=1)
+    #     peak = tracemalloc.get_traced_memory()[1]
+    # finally:
+    #     tracemalloc.stop()
+    # assert peak < 10000
+
+
 def test_func_packints_decode() -> None:
     """Test packints_decode function."""
     from tifffile._imagecodecs import packints_decode
@@ -7833,7 +8163,7 @@ def assert_filehandle(fh: FileHandle, offset: int = 0) -> None:
         )
 
 
-@pytest.mark.skipif(SKIP_HTTP, reason=REASON)
+@requires_http
 def test_filehandle_seekable() -> None:
     """Test FileHandle must be seekable."""
     from urllib.request import HTTPHandler, build_opener
@@ -7875,7 +8205,7 @@ def test_filehandle_write_bytesio_offset() -> None:
         assert fh.read(len(value)) == value
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_filehandle_filename() -> None:
     """Test FileHandle from filename."""
     with FileHandle(FILEHANDLE_NAME) as fh:
@@ -7884,7 +8214,7 @@ def test_filehandle_filename() -> None:
         assert_filehandle(fh)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_filehandle_filename_offset() -> None:
     """Test FileHandle from filename with offset."""
     with FileHandle(
@@ -7895,7 +8225,7 @@ def test_filehandle_filename_offset() -> None:
         assert_filehandle(fh, FILEHANDLE_OFFSET)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_filehandle_bytesio() -> None:
     """Test FileHandle from BytesIO."""
     with open(FILEHANDLE_NAME, 'rb') as fh:
@@ -7906,7 +8236,7 @@ def test_filehandle_bytesio() -> None:
         assert_filehandle(fh)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_filehandle_bytesio_offset() -> None:
     """Test FileHandle from BytesIO with offset."""
     with open(FILEHANDLE_NAME, 'rb') as fh:
@@ -7919,7 +8249,7 @@ def test_filehandle_bytesio_offset() -> None:
         assert_filehandle(fh, offset=FILEHANDLE_OFFSET)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_filehandle_openfile() -> None:
     """Test FileHandle from open file."""
     with open(FILEHANDLE_NAME, 'rb') as fhandle:
@@ -7930,7 +8260,7 @@ def test_filehandle_openfile() -> None:
         assert not fhandle.closed
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_filehandle_openfile_offset() -> None:
     """Test FileHandle from open file with offset."""
     with open(FILEHANDLE_NAME, 'rb') as fhandle:
@@ -7943,7 +8273,7 @@ def test_filehandle_openfile_offset() -> None:
         assert not fhandle.closed
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_filehandle_filehandle() -> None:
     """Test FileHandle from other FileHandle."""
     with FileHandle(FILEHANDLE_NAME, 'rb') as fhandle:
@@ -7954,7 +8284,7 @@ def test_filehandle_filehandle() -> None:
         assert not fhandle.closed
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_filehandle_offset() -> None:
     """Test FileHandle from other FileHandle with offset."""
     with FileHandle(FILEHANDLE_NAME, 'rb') as fhandle:
@@ -7967,7 +8297,7 @@ def test_filehandle_offset() -> None:
         assert not fhandle.closed
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_filehandle_reopen() -> None:
     """Test FileHandle close and open."""
     try:
@@ -7985,7 +8315,9 @@ def test_filehandle_reopen() -> None:
         fh.close()
 
 
-@pytest.mark.skipif(SKIP_HTTP or not IS_CG, reason=REASON)
+@requires_file
+@requires_http
+@pytest.mark.skipif(not IS_CG, reason=REASON)
 def test_filehandle_unc_path() -> None:
     """Test FileHandle from UNC path."""
     with FileHandle(r'\\localhost\test$\test_FileHandle.bin') as fh:
@@ -7994,7 +8326,8 @@ def test_filehandle_unc_path() -> None:
         assert_filehandle(fh)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
 def test_filehandle_fsspec_localfileopener() -> None:
     """Test FileHandle from fsspec LocalFileOpener."""
     with fsspec.open(FILEHANDLE_NAME, 'rb') as fhandle:
@@ -8005,7 +8338,8 @@ def test_filehandle_fsspec_localfileopener() -> None:
         assert not fhandle.closed
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
 def test_filehandle_fsspec_openfile() -> None:
     """Test FileHandle from fsspec OpenFile."""
     fhandle = fsspec.open(FILEHANDLE_NAME, 'rb')
@@ -8016,7 +8350,9 @@ def test_filehandle_fsspec_openfile() -> None:
     fhandle.close()
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_HTTP or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
+@requires_http
 def test_filehandle_fsspec_http() -> None:
     """Test FileHandle from HTTP via fsspec."""
     with fsspec.open(URL + 'test/test_FileHandle.bin', 'rb') as fhandle:
@@ -8062,7 +8398,9 @@ else:
     ]
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS or SKIP_EXTENDED, reason=REASON)
+@requires_file
+@requires_codec()
+@pytest.mark.skipif(SKIP_EXTENDED, reason=REASON)
 @pytest.mark.parametrize('filename', TIGER_FILES, ids=TIGER_IDS)
 def test_read_tigers(filename: str) -> None:
     """Test tiger images from GraphicsMagick."""
@@ -8139,7 +8477,7 @@ def test_read_tigers(filename: str) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_exif_paint() -> None:
     """Test read EXIF tags."""
     filename = _file('exif/paint.tif')
@@ -8153,7 +8491,8 @@ def test_read_exif_paint() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_hopper_2bit() -> None:
     """Test read 2-bit, fillorder=lsb2msb."""
     # https://github.com/python-pillow/Pillow/pull/1789
@@ -8212,7 +8551,8 @@ def test_read_hopper_2bit() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_hopper_4bit() -> None:
     """Test read 4-bit, fillorder=lsb2msb."""
     # https://github.com/python-pillow/Pillow/pull/1789
@@ -8266,7 +8606,7 @@ def test_read_hopper_4bit() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_lsb2msb() -> None:
     """Test read fillorder=lsb2msb, 2 series."""
     # http://lists.openmicroscopy.org.uk/pipermail/ome-users
@@ -8320,7 +8660,7 @@ def test_read_lsb2msb() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_gimp_u2() -> None:
     """Test read uint16 with horizontal predictor by GIMP."""
     filename = _file('tifffile/gimp_u2.tiff')
@@ -8340,7 +8680,7 @@ def test_read_gimp_u2() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_gimp_f4() -> None:
     """Test read float32 with horizontal predictor by GIMP."""
     filename = _file('tifffile/gimp_f4.tiff')
@@ -8362,7 +8702,7 @@ def test_read_gimp_f4() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_gimp_f2() -> None:
     """Test read float16 with horizontal predictor by GIMP."""
     filename = _file('tifffile/gimp_f2.tiff')
@@ -8386,10 +8726,8 @@ def test_read_gimp_f2() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG8.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_read_dng_jpeglossy() -> None:
     """Test read JPEG_LOSSY in DNG."""
     filename = _file('DNG/Adobe DNG Converter.dng')
@@ -8402,10 +8740,8 @@ def test_read_dng_jpeglossy() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.LJPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('ljpeg')
 def test_read_dng_ljpeg() -> None:
     """Test read 14-bit CFA LJPEG in DNG."""
     filename = _file('DNG/uint14_ljpeg_cfa.dng')
@@ -8431,10 +8767,8 @@ def test_read_dng_ljpeg() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.LJPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('ljpeg')
 def test_read_dng_linearraw() -> None:
     """Test read 12-bit LinearRAW LJPEG in DNG."""
     filename = _file('DNG/LinearRaw.dng')
@@ -8458,7 +8792,8 @@ def test_read_dng_linearraw() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 @pytest.mark.parametrize('fp', ['fp16', 'fp24', 'fp32'])
 def test_read_dng_floatpredx2(fp: str) -> None:
     """Test read FLOATINGPOINTX2 predictor in DNG."""
@@ -8487,10 +8822,8 @@ def test_read_dng_floatpredx2(fp: str) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEGXL.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpegxl')
 def test_read_dng_jpegxl() -> None:
     """Test read JPEGXL in DNG."""
     filename = _file('DNG/20240125_204051_1.dng')
@@ -8532,7 +8865,7 @@ def test_read_dng_jpegxl() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 @pytest.mark.parametrize('filename', ['sample1.orf', 'sample1.rw2'])
 def test_read_rawformats(
     filename: str, caplog: pytest.LogCaptureFixture
@@ -8544,7 +8877,7 @@ def test_read_rawformats(
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_samsung_srw3() -> None:
     """Test read Samsung SRW3 structure."""
     filename = _file('RAW/Samsung - NX1 - 14bit (3_2).tiff')
@@ -8565,7 +8898,7 @@ def test_read_samsung_srw3() -> None:
         assert 40976 in page.tags
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_iss_vista() -> None:
     """Test read bogus imagedepth tag by ISS Vista."""
     filename = _file('iss/10um_beads_14stacks_ch1.tif')
@@ -8594,7 +8927,7 @@ def test_read_iss_vista() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_vips() -> None:
     """Test read 347x641 RGB, bigtiff, pyramid, tiled, produced by VIPS."""
     filename = _file('vips.tif')
@@ -8640,7 +8973,7 @@ def test_read_vips() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_volumetric() -> None:
     """Test read 128x128x128, float32, tiled SGI."""
     filename = _file('tifffile/sgi_depth.tif')
@@ -8685,7 +9018,8 @@ def test_read_volumetric() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_oxford() -> None:
     """Test read 601x81, uint8, LZW."""
     filename = _file('juicypixels/oxford.tif')
@@ -8719,7 +9053,7 @@ def test_read_oxford() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_cramps() -> None:
     """Test 800x607 uint8, PackBits."""
     filename = _file('juicypixels/cramps.tif')
@@ -8752,7 +9086,7 @@ def test_read_cramps() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_cramps_tile() -> None:
     """Test read 800x607 uint8, raw, volumetric, tiled."""
     filename = _file('juicypixels/cramps-tile.tif')
@@ -8791,7 +9125,7 @@ def test_read_cramps_tile() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_jello() -> None:
     """Test read 256x192x3, uint16, palette, PackBits."""
     filename = _file('juicypixels/jello.tif')
@@ -8824,7 +9158,8 @@ def test_read_jello() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_quad_lzw() -> None:
     """Test read 384x512 RGB uint8 old style LZW."""
     filename = _file('libtiff/quad-lzw-compat.tiff')
@@ -8857,7 +9192,8 @@ def test_read_quad_lzw() -> None:
         assert_aszarr_method(tif, data)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_quad_lzw_le() -> None:
     """Test read 384x512 RGB uint8 LZW."""
     filename = _file('quad-lzw_le.tif')
@@ -8891,7 +9227,8 @@ def test_read_quad_lzw_le() -> None:
         assert_decode_method(page)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_quad_tile() -> None:
     """Test read 384x512 RGB uint8 LZW tiled."""
     # Strips and tiles defined in same page
@@ -8931,7 +9268,8 @@ def test_read_quad_tile() -> None:
         assert_aszarr_method(tif, data)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_strike() -> None:
     """Test read 256x200 RGBA uint8 LZW."""
     filename = _file('juicypixels/strike.tif')
@@ -8967,7 +9305,7 @@ def test_read_strike() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_incomplete_tile_contig() -> None:
     """Test read PackBits compressed incomplete tile, contig RGB."""
     filename = _file('GDAL/contig_tiled.tif')
@@ -9002,7 +9340,7 @@ def test_read_incomplete_tile_contig() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_incomplete_tile_separate() -> None:
     """Test read PackBits compressed incomplete tile, separate RGB."""
     filename = _file('GDAL/separate_tiled.tif')
@@ -9037,7 +9375,7 @@ def test_read_incomplete_tile_separate() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_django() -> None:
     """Test read 3x480x320, uint16, palette, raw."""
     filename = _file('django.tiff')
@@ -9070,7 +9408,7 @@ def test_read_django() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_pygame_icon() -> None:
     """Test read 128x128 RGBA uint8 PackBits."""
     filename = _file('pygame_icon.tiff')
@@ -9108,7 +9446,8 @@ def test_read_pygame_icon() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_rgba_wo_extra_samples() -> None:
     """Test read 1065x785 RGBA uint8."""
     filename = _file('rgba_wo_extra_samples.tif')
@@ -9144,7 +9483,7 @@ def test_read_rgba_wo_extra_samples() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_rgb565() -> None:
     """Test read 64x64 RGB uint8 5,6,5 bitspersample."""
     filename = _file('rgb565.tif')
@@ -9205,7 +9544,8 @@ def test_read_generic_series_empty(shape: tuple[int, ...]) -> None:
             assert_array_equal(tif.asarray(series=1), other)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_generic_series() -> None:
     """Test read 4 series in 6 pages."""
     filename = _file('tifffile/generic_series.tif')
@@ -9297,7 +9637,8 @@ def test_read_generic_series() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_freeimage() -> None:
     """Test read 3 series in 3 pages RGB LZW."""
     filename = _file('freeimage.tif')
@@ -9330,7 +9671,8 @@ def test_read_freeimage() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_leadtools() -> None:
     """Test read LeadTools 11-pages with different compression."""
     # https://www.leadtools.com/support/forum/posts/t10960-
@@ -9474,7 +9816,8 @@ def test_read_leadtools() -> None:
         assert data.dtype == numpy.bool_
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_ccitt_rle() -> None:
     """Test read CCITT RLE (no make-up codes) compressed TIFF."""
     filename = _file('icafe/g3_rle_no_makeup.tif')
@@ -9500,7 +9843,8 @@ def test_read_ccitt_rle() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_ccitt_g3_multistrip() -> None:
     """Test read CCITT Group 3 1-D multi-strip compressed TIFF."""
     filename = _file('icafe/g3_1d_strip.TIF')
@@ -9527,7 +9871,8 @@ def test_read_ccitt_g3_multistrip() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_ccitt_g3_no_bytecounts(caplog: pytest.LogCaptureFixture) -> None:
     """Test read CCITT Group 3 compressed TIFF missing StripByteCounts tag."""
     filename = _file('icafe/g3_1d_no_fill.TIF')
@@ -9552,7 +9897,8 @@ def test_read_ccitt_g3_no_bytecounts(caplog: pytest.LogCaptureFixture) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_ccitt_g4() -> None:
     """Test read CCITT Group 4 compressed multi-page TIFF."""
     filename = _file('icafe/group4.tif')
@@ -9589,7 +9935,7 @@ def test_read_ccitt_g4() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_c2pa() -> None:
     """Test read embedded C2PA manifest from last page of TIFF."""
     filename = _file('c2pa/C2PAManifestStore.tif')
@@ -9633,7 +9979,8 @@ def test_read_c2pa() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_12bit() -> None:
     """Test read 12 bit images."""
     filename = _file('12bit.tif')
@@ -9666,7 +10013,8 @@ def test_read_12bit() -> None:
         assert__str__(tif, 0)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_lzw_12bit_table() -> None:
     """Test read lzw-full-12-bit-table.tif.
 
@@ -9694,7 +10042,9 @@ def test_read_lzw_12bit_table() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
+@requires_codec()
 def test_read_lzw_large_buffer() -> None:
     """Test read LZW compression which requires large buffer."""
     # https://github.com/groupdocs-viewer/GroupDocs.Viewer-for-.NET-MVC-App
@@ -9721,7 +10071,8 @@ def test_read_lzw_large_buffer() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_lzw_ycbcr_subsampling() -> None:
     """Test fail LZW compression with subsampling."""
     filename = _file('lzw/lzw_ycbcr_subsampling.tif')
@@ -9741,7 +10092,7 @@ def test_read_lzw_ycbcr_subsampling() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ycbcr_subsampling() -> None:
     """Test fail YCBCR with subsampling."""
     filename = _file('ycbcr_subsampling.tif')
@@ -9761,10 +10112,8 @@ def test_read_ycbcr_subsampling() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_read_jpeg_baboon() -> None:
     """Test JPEG compression."""
     filename = _file('baboon.tiff')
@@ -9795,10 +10144,8 @@ def test_read_jpeg_baboon() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_read_jpeg_ycbcr() -> None:
     """Test read YCBCR JPEG is returned as RGB."""
     filename = _file('jpeg/jpeg_ycbcr.tiff')
@@ -9824,10 +10171,8 @@ def test_read_jpeg_ycbcr() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 @pytest.mark.parametrize(
     'filename', ['tiff_tiled_cmyk_jpeg.tif', 'tiff_strip_cmyk_jpeg.tif']
 )
@@ -9849,10 +10194,8 @@ def test_read_jpeg_cmyk(filename: str) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG8.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_read_jpeg12_mandril() -> None:
     """Test read JPEG 12-bit compression."""
     # JPEG 12-bit
@@ -9877,10 +10220,9 @@ def test_read_jpeg12_mandril() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or SKIP_LARGE or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
+@requires_ram
 def test_read_jpeg_lsb2msb() -> None:
     """Test read huge tiled, JPEG compressed, with lsb2msb specified.
 
@@ -9908,13 +10250,8 @@ def test_read_jpeg_lsb2msb() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE
-    or SKIP_CODECS
-    or not imagecodecs.JPEG.available
-    or not imagecodecs.JPEG2K.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg', 'jpeg2k')
 def test_read_aperio_j2k() -> None:
     """Test read SVS slide with J2K compression."""
     filename = _file('slides/CMU-1-JP2K-33005.tif')
@@ -9979,7 +10316,7 @@ def test_read_aperio_j2k() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_lzma() -> None:
     """Test read LZMA compression."""
     # 512x512, uint8, lzma compression
@@ -10013,9 +10350,8 @@ def test_read_lzma() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.WEBP.available, reason=REASON
-)
+@requires_file
+@requires_codec('webp')
 def test_read_webp() -> None:
     """Test read WebP compression."""
     filename = _file('GDAL/tif_webp.tif')
@@ -10041,9 +10377,8 @@ def test_read_webp() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.LERC.available, reason=REASON
-)
+@requires_file
+@requires_codec('lerc')
 def test_read_lerc() -> None:
     """Test read LERC compression."""
     if not hasattr(imagecodecs, 'LERC'):
@@ -10070,9 +10405,8 @@ def test_read_lerc() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.ZSTD.available, reason=REASON
-)
+@requires_file
+@requires_codec('zstd')
 def test_read_zstd() -> None:
     """Test read ZStd compression."""
     filename = _file('GDAL/byte_zstd.tif')
@@ -10096,15 +10430,10 @@ def test_read_zstd() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec('jetraw')
 def test_read_jetraw() -> None:
     """Test read Jetraw compression."""
-    try:
-        have_jetraw = imagecodecs.JETRAW.available
-    except AttributeError:
-        # requires imagecodecs > 2022.22.2
-        have_jetraw = False
-
     filename = _file('jetraw/16ms-1.p.tif')
     with TiffFile(filename) as tif:
         assert len(tif.pages) == 1
@@ -10118,14 +10447,13 @@ def test_read_jetraw() -> None:
         assert page.samplesperpixel == 1
         assert__str__(tif)
         # assert data
-        if not have_jetraw:
-            pytest.skip('Jetraw codec not available')
         image = tif.asarray()
         assert image[1490, 1830] == 36554
         assert_aszarr_method(tif, image)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_pixtiff() -> None:
     """Test read PIXTIFF compression."""
     # https://github.com/haraldk/TwelveMonkeys/issues/307
@@ -10175,10 +10503,8 @@ def test_read_pixtiff() -> None:
         assert tuple(image[1000, 700]) == (89, 70, 80)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.LJPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('ljpeg')
 def test_read_dng() -> None:
     """Test read JPEG compressed CFA image in SubIFD."""
     filename = _file('DNG/IMG_0793.DNG')
@@ -10208,10 +10534,8 @@ def test_read_dng() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.LJPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('ljpeg')
 def test_read_cfa() -> None:
     """Test read 14-bit uncompressed and JPEG compressed CFA image."""
     filename = _file('DNG/cinemadng/M14-1451_000085_cDNG_uncompressed.dng')
@@ -10244,7 +10568,8 @@ def test_read_cfa() -> None:
         assert_aszarr_method(tif, data)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_lena_be_f16_contig() -> None:
     """Test read big endian float16 horizontal differencing."""
     filename = _file('PS/lena_be_f16_contig.tif')
@@ -10281,7 +10606,8 @@ def test_read_lena_be_f16_contig() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_lena_be_f16_lzw_planar() -> None:
     """Test read big endian, float16, LZW, horizontal differencing."""
     filename = _file('PS/lena_be_f16_lzw_planar.tif')
@@ -10319,7 +10645,8 @@ def test_read_lena_be_f16_lzw_planar() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_lena_be_f32_deflate_contig() -> None:
     """Test read big endian, float32 horizontal differencing, deflate."""
     filename = _file('PS/lena_be_f32_deflate_contig.tif')
@@ -10356,7 +10683,8 @@ def test_read_lena_be_f32_deflate_contig() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_lena_le_f32_lzw_planar() -> None:
     """Test read little endian, LZW, float32 horizontal differencing."""
     filename = _file('PS/lena_le_f32_lzw_planar.tif')
@@ -10393,7 +10721,7 @@ def test_read_lena_le_f32_lzw_planar() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_lena_be_rgb48() -> None:
     """Test read RGB48."""
     filename = _file('PS/lena_be_rgb48.tif')
@@ -10427,7 +10755,8 @@ def test_read_lena_be_rgb48() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_huge_ps5_memmap() -> None:
     """Test read 30000x30000 float32 contiguous."""
     filename = _file('large/huge_ps5.tif')
@@ -10464,7 +10793,8 @@ def test_read_huge_ps5_memmap() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_movie() -> None:
     """Test read 30000 pages, uint16."""
     filename = _file('tifffile/movie.tif')
@@ -10509,7 +10839,8 @@ def test_read_movie() -> None:
         assert__str__(tif, 0)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_movie_memmap() -> None:
     """Test read 30000 pages memory-mapped."""
     filename = _file('tifffile/movie.tif')
@@ -10526,7 +10857,8 @@ def test_read_movie_memmap() -> None:
         assert__str__(tif, 0)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_100000_pages_movie() -> None:
     """Test read 100000x64x64 big endian in memory."""
     filename = _file('tifffile/100000_pages.tif')
@@ -10582,7 +10914,8 @@ def test_read_100000_pages_movie() -> None:
         assert__str__(tif, 0)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_chart_bl() -> None:
     """Test read 13228x18710, 1 bit, no bitspersample tag."""
     filename = _file('tifffile/chart_bl.tif')
@@ -10617,7 +10950,8 @@ def test_read_chart_bl() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_srtm_20_13() -> None:
     """Test read 6000x6000 int16 GDAL."""
     filename = _file('large/srtm_20_13.tif')
@@ -10656,7 +10990,9 @@ def test_read_srtm_20_13() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
+@requires_codec()
 def test_read_gel_scan() -> None:
     """Test read 6976x4992x3 uint8 LZW."""
     filename = _file('large/gel_1-scan2.tif')
@@ -10690,7 +11026,7 @@ def test_read_gel_scan() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_caspian() -> None:
     """Test read 3x220x279 float64, RGB, deflate, GDAL."""
     filename = _file('juicypixels/caspian.tif')
@@ -10725,7 +11061,7 @@ def test_read_caspian() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_subifds_array() -> None:
     """Test read SubIFDs."""
     filename = _file('Tiff-Library-4J/IFD struct/SubIFDs array E.tif')
@@ -10790,7 +11126,7 @@ def test_read_subifds_array() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_subifd4() -> None:
     """Test read BigTIFFSubIFD4."""
     filename = _file('twelvemonkeys/bigtiff/BigTIFFSubIFD4.tif')
@@ -10825,7 +11161,7 @@ def test_read_subifd4() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_subifd8() -> None:
     """Test read BigTIFFSubIFD8."""
     filename = _file('twelvemonkeys/bigtiff/BigTIFFSubIFD8.tif')
@@ -10860,9 +11196,7 @@ def test_read_subifd8() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_CODECS or not imagecodecs.JPEG.available, reason=REASON
-)
+@requires_codec('jpeg')
 def test_read_tiles() -> None:
     """Test iteration over tiles, manually and via page.segments."""
     data = numpy.arange(600 * 500 * 3, dtype=numpy.uint8).reshape(
@@ -10902,7 +11236,7 @@ def test_read_tiles() -> None:
                     assert array_equal(tile, segment_tile)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_lsm_rgba_zstack() -> None:
     """Test read LSM: ZCYX RGBA (SpectralScan=0, ChannelWavelength set)."""
     # non-spectral: C coords should be string ColorNames,
@@ -10958,7 +11292,8 @@ def test_read_lsm_rgba_zstack() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_lsm_mosaic() -> None:
     """Test read LSM: PTZCYX (Mosaic mode), two areas, 32 samples, >4 GB."""
     # LSM files are little endian with two series, one of which is reduced RGB
@@ -11012,7 +11347,8 @@ def test_read_lsm_mosaic() -> None:
         assert__str__(tif, 0)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_lsm_carpet() -> None:
     """Test read LSM: TYX (time series x-y), 72000 pages."""
     # reads very slowly, ensure colormap is not applied
@@ -11065,7 +11401,8 @@ def test_read_lsm_carpet() -> None:
         assert__str__(tif, 0)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_lsm_sfcs() -> None:
     """Test read LSM linescan: TX (time series y), 1 page."""
     # second page/series is corrupted: ImageLength=128 but StripByteCounts=1
@@ -11127,7 +11464,8 @@ def test_read_lsm_sfcs() -> None:
         assert__str__(tif, 0)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_lsm_line_2channel() -> None:
     """Test read LSM point scan with 2 channels: CTX, 1 page."""
     # https://github.com/cgohlke/tifffile/issues/269
@@ -11190,7 +11528,7 @@ def test_read_lsm_line_2channel() -> None:
         assert__str__(tif, 0)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_lsm_take1() -> None:
     """Test read LSM: TZCYX (Plane mode), single image, uint8."""
     filename = _file('lsm/take1.lsm')
@@ -11272,7 +11610,7 @@ def test_read_lsm_take1() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_lsm_2chzt() -> None:
     """Test read LSM: ZCYX (Stack mode) uint8."""
     filename = _file('scif.io/2chZT.lsm')
@@ -11386,7 +11724,7 @@ def test_read_lsm_2chzt() -> None:
         assert__str__(tif, 0)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_lsm_unbounderror() -> None:
     """Test read LSM: MZSYX (196, 2, 33, 512, 512)."""
     # file is > 4GB with no time axis
@@ -11476,7 +11814,8 @@ def test_read_lsm_unbounderror() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_lsm_incomplete(caplog: pytest.LogCaptureFixture) -> None:
     """Test read LSM: MZSYX (196, 2, 33, 512, 512)."""
     # file is ~18 GB incompletely written, dataoffsets zeroed
@@ -11564,7 +11903,8 @@ def test_read_lsm_incomplete(caplog: pytest.LogCaptureFixture) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_lsm_earpax2isl11() -> None:
     """Test read LSM: ZCYX (19, 3, 512, 512) uint8, RGB, LZW."""
     filename = _file('lsm/earpax2isl11.lzw.lsm')
@@ -11644,7 +11984,9 @@ def test_read_lsm_earpax2isl11() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
+@requires_codec()
 def test_read_lsm_mb231paxgfp_060214() -> None:
     """Test read LSM with many LZW compressed pages."""
     # TZCYX (Stack mode), (60, 31, 2, 512, 512), 3720
@@ -11712,7 +12054,9 @@ def test_read_lsm_mb231paxgfp_060214() -> None:
         assert__str__(tif, 0)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
+@requires_codec()
 def test_read_lsm_mptcyx() -> None:
     """Test read compressed LSM > 4GB."""
     # MPTCYX, (25, 4, 12, 33, 1024, 1024), 2400 pages
@@ -11790,7 +12134,8 @@ def test_read_lsm_mptcyx() -> None:
         assert__str__(tif, 0)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_lsm_lzw_no_eoi() -> None:
     """Test read LSM with LZW compressed strip without EOI."""
     # The first LZW compressed strip in page 834 has no EOI
@@ -11823,7 +12168,7 @@ def test_read_lsm_lzw_no_eoi() -> None:
         assert__str__(tif, 0)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_stk_nonstack() -> None:
     """Test read MetaMorph STK with single plane."""
     # https://github.com/cgohlke/tifffile/pull/217
@@ -11884,7 +12229,7 @@ def test_stk_nonstack() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_stk_zseries() -> None:
     """Test read MetaMorph STK z-series."""
     filename = _file('stk/zseries.stk')
@@ -11948,7 +12293,7 @@ def test_read_stk_zseries() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_stk_zser24() -> None:
     """Test read MetaMorph STK RGB z-series."""
     filename = _file('stk/zser24.stk')
@@ -12003,7 +12348,7 @@ def test_read_stk_zser24() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_stk_diatoms3d() -> None:
     """Test read MetaMorph STK time-series."""
     filename = _file('stk/diatoms3d.stk')
@@ -12064,7 +12409,7 @@ def test_read_stk_diatoms3d() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_stk_greenbeads() -> None:
     """Test read MetaMorph STK time-series, but time_created is corrupt (?)."""
     # 8bit palette is present but should not be applied
@@ -12115,7 +12460,7 @@ def test_read_stk_greenbeads() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_stk_10xcalib() -> None:
     """Test read MetaMorph STK two planes, not Z or T series."""
     filename = _file('stk/10xcalib.stk')
@@ -12171,7 +12516,8 @@ def test_read_stk_10xcalib() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_stk_112508h100() -> None:
     """Test read MetaMorph STK large time-series."""
     filename = _file('stk/112508h100.stk')
@@ -12223,7 +12569,8 @@ def test_read_stk_112508h100() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_stk_noname() -> None:
     """Test read MetaMorph STK with no name in metadata."""
     # https://forum.image.sc/t/metamorph-stack-issue-with-ome-metadata-
@@ -12268,10 +12615,8 @@ def test_read_stk_noname() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_read_ndpi_cmu1() -> None:
     """Test read Hamamatsu NDPI slide, JPEG."""
     filename = _file('HamamatsuNDPI/CMU-1.ndpi')
@@ -12325,10 +12670,9 @@ def test_read_ndpi_cmu1() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or SKIP_LARGE or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
+@requires_ram
 def test_read_ndpi_cmu2() -> None:
     """Test read Hamamatsu NDPI slide, JPEG."""
     # JPEG stream too large to be opened with unpatched libjpeg
@@ -12367,10 +12711,9 @@ def test_read_ndpi_cmu2() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_LARGE or SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
+@requires_ram
 def test_read_ndpi_4gb() -> None:
     """Test read > 4 GB Hamamatsu NDPI slide, JPEG 103680x188160."""
     filename = _file('HamamatsuNDPI/103680x188160.ndpi')
@@ -12448,10 +12791,8 @@ def test_read_ndpi_4gb() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEGXR.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpegxr')
 def test_read_ndpi_jpegxr() -> None:
     """Test read Hamamatsu NDPI slide with JPEG XR compression."""
     # https://downloads.openmicroscopy.org/images/Hamamatsu-NDPI/hamamatsu/
@@ -12518,10 +12859,9 @@ def test_read_ndpi_jpegxr() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_LARGE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
+@requires_ram
 def test_read_ndpi_databytecounts() -> None:
     """Test read Hamamatsu NDPI slide databytecounts do not overflow."""
     # https://forum.image.sc/t/some-ndpi-files-not-opening-in-qupath-v0-4-1
@@ -12559,10 +12899,8 @@ def test_read_ndpi_databytecounts() -> None:
         assert tuple(page.asarray()[60000, 150000]) == (216, 221, 217)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_read_ndpi_layers() -> None:
     """Test read Hamamatsu NDPI slide with 5 layers."""
     filename = _file('HamamatsuNDPI/hamamatsu_5-layers.ndpi')
@@ -12665,10 +13003,8 @@ def test_read_ndpi_layers() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_read_ndpi_ascii() -> None:
     """Test read Hamamatsu NDPI slide with short ASCII strings."""
     # https://openslide.cs.cmu.edu/download/openslide-testdata/Hamamatsu/
@@ -12716,10 +13052,30 @@ def test_read_ndpi_ascii() -> None:
         assert tif.pages[-1].tags[65476].value == 'IVR modified'
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+def test_read_ndpi_ascii_inline() -> None:
+    """Test read Hamamatsu NDPI slide with inline short ASCII strings."""
+    # https://github.com/cgohlke/tifffile/issues/333
+    # https://zenodo.org/records/6924901
+    # NZAcquire 1.3.11.36 violates the NDPI specification
+    filename = _file('HamamatsuNDPI/6-21_HE_Hamamatsu_40x.ndpi')
+    with TiffFile(filename) as tif:
+        assert tif.is_ndpi
+        assert len(tif.pages) == 8
+        assert tif.pages.first.software == 'NZAcquire 1.3.11.36'
+
+        for page in tif.pages[:6]:
+            assert isinstance(page, TiffPage)
+            tag = page.tags[65459]
+            assert tag.count == 4
+            tif.filehandle.seek(tag.offset + 8)
+            assert tif.filehandle.read(4) == b'RGB\x00'
+            assert tag.valueoffset == tag.offset + 8  # not 4343634
+            assert tag.value == 'RGB'
+
+
+@requires_file
+@requires_codec('jpeg')
 def test_read_svs_cmu1() -> None:
     """Test read Aperio SVS slide, JPEG and LZW."""
     filename = _file('AperioSVS/CMU-1.svs')
@@ -12776,10 +13132,8 @@ def test_read_svs_cmu1() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG2K.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg2k')
 def test_read_svs_jp2k_33003_1() -> None:
     """Test read Aperio SVS slide, JP2000 and LZW."""
     filename = _file('AperioSVS/JP2K-33003-1.svs')
@@ -12831,10 +13185,8 @@ def test_read_svs_jp2k_33003_1() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_read_mikroscan() -> None:
     """Test read Mikroscan TIFF slide."""
     filename = _file('MikroScan/01_I_RE_B.tif')
@@ -12873,10 +13225,8 @@ def test_read_mikroscan() -> None:
         assert series_thumb.shape == (1328, 2032, 3)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_read_motic() -> None:
     """Test read Motic TIFF slide."""
     # Motic format is structurally identical to Aperio SVS
@@ -12884,10 +13234,8 @@ def test_read_motic() -> None:
     pytest.skip('Motic test file not available')
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_read_trestle() -> None:
     """Test read Trestle TIFF slide."""
     filename = _file('Trestle/CMU-1/CMU-1.tif')
@@ -12938,10 +13286,8 @@ def test_read_trestle() -> None:
         assert series.levels[2].mpp == pytest.approx((2.57, 2.66), rel=1e-2)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_read_huron() -> None:
     """Test read Huron TIFF slide, JPEG."""
     filename = _file('Huron/Huron-1-40x.tif')
@@ -13021,10 +13367,8 @@ def test_read_huron() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_read_bif(caplog: pytest.LogCaptureFixture) -> None:
     """Test read Ventana BIF slide."""
     filename = _file('VentanaBIF/OS-2.bif')
@@ -13097,10 +13441,8 @@ def test_read_bif(caplog: pytest.LogCaptureFixture) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_read_bif_zstack(caplog: pytest.LogCaptureFixture) -> None:
     """Test read Ventana BIF slide with Z-stack."""
     filename = _file('VentanaBIF/altacel_3pointfocus_bif_1_5_m_5L_20X.bif')
@@ -13141,10 +13483,9 @@ def test_read_bif_zstack(caplog: pytest.LogCaptureFixture) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_LARGE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
+@requires_ram
 def test_read_scn_collection() -> None:
     """Test read Leica SCN slide, JPEG."""
     # collection of 43 CZYX images
@@ -13180,7 +13521,7 @@ def test_read_scn_collection() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_scanimage_metadata() -> None:
     """Test read ScanImage metadata."""
     filename = _file('ScanImage/TS_UnitTestImage_BigTIFF.tif')
@@ -13191,7 +13532,7 @@ def test_read_scanimage_metadata() -> None:
     assert roi_data['RoiGroups']['imagingRoiGroup']['ver'] == 1
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_scanimage_2021() -> None:
     """Test read ScanImage metadata."""
     # https://github.com/cgohlke/tifffile/issues/46
@@ -13243,7 +13584,7 @@ def test_read_scanimage_2021() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_scanimage_no_framedata() -> None:
     """Test read ScanImage no FrameData."""
     filename = _file('ScanImage/PSF001_ScanImage36.tif')
@@ -13269,7 +13610,8 @@ def test_read_scanimage_no_framedata() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_scanimage_2gb() -> None:
     """Test read ScanImage non-BigTIFF > 2 GB.
 
@@ -13327,7 +13669,7 @@ def test_read_scanimage_2gb() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_scanimage_bigtiff() -> None:
     """Test read ScanImage BigTIFF."""
     # https://github.com/cgohlke/tifffile/issues/29
@@ -13379,7 +13721,7 @@ def test_read_scanimage_bigtiff() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_single_channel() -> None:
     """Test read OME image."""
     # 2D (single image)
@@ -13419,7 +13761,7 @@ def test_read_ome_single_channel() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_multi_channel() -> None:
     """Test read OME multi channel image."""
     # 2D (3 channels)
@@ -13460,7 +13802,7 @@ def test_read_ome_multi_channel() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_z_series() -> None:
     """Test read OME volume."""
     # 3D (5 focal planes)
@@ -13498,7 +13840,7 @@ def test_read_ome_z_series() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_multi_channel_z_series() -> None:
     """Test read OME multi-channel volume."""
     # 3D (5 focal planes, 3 channels)
@@ -13538,7 +13880,7 @@ def test_read_ome_multi_channel_z_series() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_time_series() -> None:
     """Test read OME time-series of images."""
     # 3D (7 time points)
@@ -13576,7 +13918,7 @@ def test_read_ome_time_series() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_multi_channel_time_series() -> None:
     """Test read OME time-series of multi-channel images."""
     # 3D (7 time points, 3 channels)
@@ -13619,7 +13961,7 @@ def test_read_ome_multi_channel_time_series() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_4d_series() -> None:
     """Test read OME time-series of volumes."""
     # 4D (7 time points, 5 focal planes)
@@ -13655,7 +13997,7 @@ def test_read_ome_4d_series() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_multi_channel_4d_series() -> None:
     """Test read OME time-series of multi-channel volumes."""
     # 4D (7 time points, 5 focal planes, 3 channels)
@@ -13706,7 +14048,7 @@ def test_read_ome_multi_channel_4d_series() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_modulo_flim() -> None:
     """Test read OME modulo FLIM."""
     filename = _file('OME/modulo/FLIM-ModuloAlongC.ome.tiff')
@@ -13746,7 +14088,7 @@ def test_read_ome_modulo_flim() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_modulo_flim_tcspc() -> None:
     """Test read OME modulo FLIM TSCPC."""
     # Two channels each recorded at two timepoints and eight histogram bins
@@ -13782,7 +14124,7 @@ def test_read_ome_modulo_flim_tcspc() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_modulo_spim() -> None:
     """Test read OME modulo SPIM."""
     # 2x2 tile of planes each recorded at 4 angles
@@ -13818,7 +14160,7 @@ def test_read_ome_modulo_spim() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_modulo_lambda() -> None:
     """Test read OME modulo LAMBDA."""
     # Excitation of 5 wavelength [big-lambda] each recorded at 10 emission
@@ -13855,7 +14197,7 @@ def test_read_ome_modulo_lambda() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_multiimage_pixels() -> None:
     """Test read OME with three image series."""
     filename = _file('OME/bioformats-artificial/multi-image-pixels.ome.tif')
@@ -13895,7 +14237,7 @@ def test_read_ome_multiimage_pixels() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_multiimage_nouuid() -> None:
     """Test read single-file, multi-image OME without UUID."""
     filename = _file(
@@ -13939,7 +14281,7 @@ def test_read_ome_multiimage_nouuid() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_zen_2chzt() -> None:
     """Test read OME time-series of two-channel volumes by ZEN 2011."""
     filename = _file('OME/zen_2chzt.ome.tiff')
@@ -13985,7 +14327,8 @@ def test_read_ome_zen_2chzt() -> None:
         assert__str__(tif, 0)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_ome_multifile() -> None:
     """Test read OME CTZYX series in 86 files."""
     # (2, 43, 10, 512, 512) CTZYX uint8 in 86 files, 10 pages each
@@ -14047,7 +14390,8 @@ def test_read_ome_multifile() -> None:
     #         self.assertTrue(page.parent.filehandle._fh)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_ome_multifile_missing(caplog: pytest.LogCaptureFixture) -> None:
     """Test read OME referencing missing files."""
     # (2, 43, 10, 512, 512) CTZYX uint8, 85 files missing
@@ -14095,7 +14439,8 @@ def test_read_ome_multifile_missing(caplog: pytest.LogCaptureFixture) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_ome_multifile_bytesio(caplog: pytest.LogCaptureFixture) -> None:
     """Test read OME multifile series with BinaryIO."""
     # (2, 43, 10, 512, 512) CTZYX uint8, 85 files missing
@@ -14207,7 +14552,9 @@ def test_read_ome_multifile_outside_directory(
     assert 'UUID of file outside directory does not match' in caplog.text
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
+@requires_codec()
 def test_read_ome_multifile_pyramidal() -> None:
     """Test read OME pyramidal series in 35 files."""
     # (35, 27328, 54002), 7 levels, CYX uint16 in 35 files, 1 page each
@@ -14295,7 +14642,7 @@ def test_read_ome_multifile_pyramidal() -> None:
             assert bool(page.parent.filehandle._fh) == (page.parent == tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_companion(caplog: pytest.LogCaptureFixture) -> None:
     """Test read multifile OME-TIFF using companion file."""
     filename = _file('OME/companion/multifile-Z2.ome.tiff')
@@ -14320,7 +14667,7 @@ def test_read_ome_companion(caplog: pytest.LogCaptureFixture) -> None:
     assert array_equal(image, image2)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_rgb() -> None:
     """Test read OME RGB image."""
     # https://github.com/openmicroscopy/bioformats/pull/1986
@@ -14357,7 +14704,8 @@ def test_read_ome_rgb() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_ome_samplesperpixel() -> None:
     """Test read OME image stack with SamplesPerPixel>1."""
     # Reported by Grzegorz Bokota on 2019.1.30
@@ -14392,7 +14740,7 @@ def test_read_ome_samplesperpixel() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_float_modulo_attributes() -> None:
     """Test read OME with floating point modulo attributes."""
     # reported by Start Berg. File by Lorenz Maier.
@@ -14429,7 +14777,7 @@ def test_read_ome_float_modulo_attributes() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_cropped(caplog: pytest.LogCaptureFixture) -> None:
     """Test read bad OME by ImageJ cropping."""
     # ImageJ produces invalid ome-xml when cropping
@@ -14467,7 +14815,9 @@ def test_read_ome_cropped(caplog: pytest.LogCaptureFixture) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
+@requires_codec()
 def test_read_ome_corrupted_page(caplog: pytest.LogCaptureFixture) -> None:
     """Test read OME with corrupted but not referenced page."""
     # https://forum.image.sc/t/qupath-0-2-0-not-able-to-open-ome-tiff/23821/3
@@ -14505,7 +14855,7 @@ def test_read_ome_corrupted_page(caplog: pytest.LogCaptureFixture) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_nikon() -> None:
     """Test read bad OME by Nikon."""
     # OME-XML references only first image
@@ -14558,7 +14908,7 @@ def test_read_ome_nikon() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ome_shape_mismatch(caplog: pytest.LogCaptureFixture) -> None:
     """Test read OME with page shape mismatch."""
     # TCX (20000, 2, 500) is stored in 2 pages of (20000, 500)
@@ -14596,10 +14946,8 @@ def test_read_ome_shape_mismatch(caplog: pytest.LogCaptureFixture) -> None:
         assert series.kind == 'generic'
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG2K.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg2k')
 def test_read_ome_jpeg2000_be() -> None:
     """Test read JPEG2000 compressed big-endian OME-TIFF."""
     filename = _file('OME/mitosis.jpeg2000.ome.tif')
@@ -14634,10 +14982,8 @@ def test_read_ome_jpeg2000_be() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG2K.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg2k')
 def test_read_ome_jpeg2000_lossy() -> None:
     """Test read JPEG_2000_LOSSY compressed OME-TIFF."""
     # https://github.com/cgohlke/tifffile/issues/329
@@ -14677,7 +15023,36 @@ def test_read_ome_jpeg2000_lossy() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec('jpeg')
+def test_read_ome_jpeg_ycbcr_planar() -> None:
+    """Test read planar JPEG OME-TIFF with missing YCbCrSubSampling tag."""
+    # https://github.com/ome/bioformats/issues/4544
+    # bfconvert rgb_u1.tif jpeg_planar.ome.tif
+    #     -compression JPEG -tilex 32 -tiley 32
+    # the file declares YCbCr with the default (2, 2) subsampling and
+    # separate planes but stores full-size single-component JPEG tiles
+    filename = _file('OME/jpeg_planar.ome.tif')
+    with TiffFile(filename) as tif:
+        assert tif.is_ome
+        page = tif.pages.first
+        assert page.compression == COMPRESSION.JPEG
+        assert page.photometric == PHOTOMETRIC.YCBCR
+        assert page.planarconfig == PLANARCONFIG.SEPARATE
+        assert 'YCbCrSubSampling' not in page.tags
+        assert page.subsampling is None
+        assert not page.is_subsampled  # workaround for OME-TIFF
+        assert page.is_tiled
+        assert page.shape == (3, 32, 31)
+        data = tif.asarray()
+        assert data.shape == (3, 32, 31)
+        assert data.dtype == numpy.uint8
+        assert tuple(data[:, 0, 0]) == (131, 197, 163)
+        assert tuple(data[:, 31, 30]) == (141, 124, 36)
+
+
+@requires_file
+@requires_codec()
 def test_read_ome_samplesperpixel_mismatch(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -14712,7 +15087,8 @@ def test_read_ome_samplesperpixel_mismatch(
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
 @pytest.mark.parametrize('chunkmode', [0, 2])
 def test_read_ome_multiscale(chunkmode: int) -> None:
     """Test read pyramidal OME file."""
@@ -14752,7 +15128,8 @@ def test_read_ome_multiscale(chunkmode: int) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
 def test_read_ome_multiscale_store() -> None:
     """Test ZarrTiffStore keys and attrs for pyramidal OME file."""
     # NGFF 0.5 + Zarr v3: group zarr.json and per-level zarr.json
@@ -14835,7 +15212,7 @@ def test_read_ome_multiscale_store() -> None:
             del z
 
 
-@pytest.mark.skipif(SKIP_ZARR, reason=REASON)
+@requires_zarr
 def test_read_tiffstore_dimension_names() -> None:
     """Test ZarrTiffStore dimension_names parameter."""
     with TempFileName('tiffstore_dimension_names') as filename:
@@ -14854,7 +15231,8 @@ def test_read_tiffstore_dimension_names() -> None:
                 assert zj['dimension_names'] == custom
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
 def test_read_tiffstore_multiscales_dimension_names() -> None:
     """Test ZarrTiffStore dimension_names parameter for multiscales."""
     filename = _file('tifffile/multiscene_pyramidal.ome.tif')
@@ -14877,7 +15255,7 @@ def test_read_tiffstore_multiscales_dimension_names() -> None:
             assert [ax['name'] for ax in axes] == custom
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_andor_light_sheet_512p() -> None:
     """Test read Andor."""
     # 12113x13453, uint16
@@ -14918,7 +15296,7 @@ def test_read_andor_light_sheet_512p() -> None:
         assert__str__(tif, 0)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_nih_morph() -> None:
     """Test read NIH."""
     # 388x252 uint8
@@ -14961,7 +15339,7 @@ def test_read_nih_morph() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_nih_silver_lake() -> None:
     """Test read NIH palette."""
     # 259x187 16 bit palette
@@ -15007,7 +15385,7 @@ def test_read_nih_silver_lake() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_nih_scala_media() -> None:
     """Test read multi-page NIH."""
     # 36x54x84 palette
@@ -15050,7 +15428,7 @@ def test_read_nih_scala_media() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_nih_2d_gel() -> None:
     """Test read NIH with spatial calibration (xscale = pixels per unit)."""
     # 480x640 uint8, XScale=119 pixels/mi, UnitsID=8 (miles)
@@ -15078,7 +15456,8 @@ def test_read_nih_2d_gel() -> None:
         assert series.coord_units == {'X': 'mile', 'Y': 'mile'}
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_imagej_rrggbb() -> None:
     """Test read planar RGB ImageJ file created by Bio-Formats."""
     filename = _file('tifffile/rrggbb.ij.tif')
@@ -15129,7 +15508,7 @@ def test_read_imagej_rrggbb() -> None:
         assert__str__(tif, 0)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_imagej_focal1() -> None:
     """Test read ImageJ 205x434x425 uint8."""
     filename = _file('imagej/focal1.tif')
@@ -15180,7 +15559,7 @@ def test_read_imagej_focal1() -> None:
         assert__str__(tif, 0)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_imagej_hela_cells() -> None:
     """Test read ImageJ 512x672 RGB uint16."""
     filename = _file('imagej/hela-cells.tif')
@@ -15224,7 +15603,7 @@ def test_read_imagej_hela_cells() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_imagej_flybrain() -> None:
     """Test read ImageJ 57x256x256 RGB."""
     filename = _file('imagej/flybrain.tif')
@@ -15267,7 +15646,7 @@ def test_read_imagej_flybrain() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_imagej_confocal_series() -> None:
     """Test read ImageJ 25x2x400x400 ZCYX."""
     filename = _file('imagej/confocal-series.tif')
@@ -15337,7 +15716,7 @@ def test_read_imagej_confocal_series() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_imagej_graphite() -> None:
     """Test read ImageJ 1024x593 float32."""
     filename = _file('imagej/graphite1-1024.tif')
@@ -15380,7 +15759,7 @@ def test_read_imagej_graphite() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_imagej_bat_cochlea_volume() -> None:
     """Test read ImageJ 114 images, no frames, slices, channels specified."""
     filename = _file('imagej/bat-cochlea-volume.tif')
@@ -15423,7 +15802,7 @@ def test_read_imagej_bat_cochlea_volume() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_imagej_first_instar_brain() -> None:
     """Test read ImageJ 56x256x256x3 ZYXS."""
     filename = _file('imagej/first-instar-brain.tif')
@@ -15463,7 +15842,7 @@ def test_read_imagej_first_instar_brain() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_imagej_fluorescentcells() -> None:
     """Test read ImageJ three channels."""
     filename = _file('imagej/FluorescentCells.tif')
@@ -15501,7 +15880,8 @@ def test_read_imagej_fluorescentcells() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_imagej_100000_pages() -> None:
     """Test read ImageJ with 100000 pages."""
     # 100000x64x64
@@ -15544,7 +15924,7 @@ def test_read_imagej_100000_pages() -> None:
         del data
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_imagej_invalid_metadata(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -15623,7 +16003,7 @@ def test_read_imagej_missing_pages(
             assert array_equal(image, data)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_imagej_invalid_hyperstack() -> None:
     """Test read bad ImageJ hyperstack."""
     # file claims to be a hyperstack but is not stored as such
@@ -15657,7 +16037,7 @@ def test_read_imagej_invalid_hyperstack() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_scifio() -> None:
     """Test read SCIFIO file using ImageJ metadata."""
     # https://github.com/AllenCellModeling/aicsimageio/issues/436
@@ -15696,7 +16076,7 @@ def test_read_scifio() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_fluoview_lsp1_v_laser() -> None:
     """Test read FluoView CTYX."""
     # raises 'UnicodeWarning: Unicode equal comparison failed' on Python 2
@@ -15749,7 +16129,8 @@ def test_read_fluoview_lsp1_v_laser() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_fluoview_120816_bf_f0000() -> None:
     """Test read FluoView TZYX."""
     filename = _file('fluoview/120816_bf_f0000.tif')
@@ -15789,7 +16170,8 @@ def test_read_fluoview_120816_bf_f0000() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_metaseries() -> None:
     """Test read MetaSeries 1040x1392 uint16, LZW."""
     # Strips do not contain an EOI code as required by the TIFF spec.
@@ -15821,7 +16203,7 @@ def test_read_metaseries() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_metaseries_g4d7r() -> None:
     """Test read Metamorph/Metaseries."""
     # 12113x13453, uint16
@@ -15871,7 +16253,7 @@ def test_read_metaseries_g4d7r() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_mdgel_rat() -> None:
     """Test read Molecular Dynamics GEL."""
     # Second page does not contain data, only private tags
@@ -15931,7 +16313,7 @@ def test_read_mdgel_rat() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_mediacy_imagepro() -> None:
     """Test read Media Cybernetics SEQ."""
     # TZYX, uint16, OME multifile TIFF
@@ -15967,7 +16349,7 @@ def test_read_mediacy_imagepro() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_pilatus_100k() -> None:
     """Test read Pilatus."""
     filename = _file('TvxPilatus/Pilatus100K_scan030_033.tiff')
@@ -15993,7 +16375,7 @@ def test_read_pilatus_100k() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_pilatus_gibuf2() -> None:
     """Test read Pilatus."""
     filename = _file('TvxPilatus/GIbuf2_A9_18_001_0009.tiff')
@@ -16016,7 +16398,7 @@ def test_read_pilatus_gibuf2() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_epics_attrib() -> None:
     """Test read EPICS."""
     filename = _file('epics/attrib.tif')
@@ -16052,7 +16434,7 @@ def test_read_epics_attrib() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_tvips_tietz_16bit() -> None:
     """Test read TVIPS metadata."""
     # file provided by Marco Oster on 10/26/2016
@@ -16069,7 +16451,7 @@ def test_read_tvips_tietz_16bit() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_gdal_structural_metadata() -> None:
     """Test read non-TIFF GDAL structural metadata."""
     filename = _file('CloudOptimizedGeoTIFF/cog_rgb.tif')
@@ -16092,7 +16474,7 @@ def test_read_gdal_structural_metadata() -> None:
         }
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_geotiff_dimapdocument() -> None:
     """Test read GeoTIFF with 43 MB XML tag value."""
     # tag 65000  45070067s @487  "<Dimap_Document...
@@ -16143,7 +16525,7 @@ def test_read_geotiff_dimapdocument() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_geotiff_spaf27_markedcorrect() -> None:
     """Test read GeoTIFF."""
     filename = _file('geotiff/spaf27_markedcorrect.tif')
@@ -16178,7 +16560,7 @@ def test_read_geotiff_spaf27_markedcorrect() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_geotiff_cint16() -> None:
     """Test read complex integer images."""
     filename = _file('geotiff/cint16.tif')
@@ -16206,7 +16588,7 @@ def test_read_geotiff_cint16() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 @pytest.mark.parametrize('bits', [16, 32])
 def test_read_complexint(bits: int) -> None:
     """Test read complex integer images."""
@@ -16238,7 +16620,7 @@ def test_read_complexint(bits: int) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_series_geotiff_ml_30m() -> None:
     """Test series_geotiff with ModelPixelScale and ModelTiepoint."""
     filename = _file('GeoTIFF/ML_30m.tif')
@@ -16271,7 +16653,7 @@ def test_series_geotiff_ml_30m() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_series_geotiff_dimapdocument_coords() -> None:
     """Test series_geotiff coords from ModelTransformation."""
     filename = _file('geotiff/DimapDocument.tif')
@@ -16298,7 +16680,8 @@ def test_series_geotiff_dimapdocument_coords() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_qpi() -> None:
     """Test read PerkinElmer-QPI, non Pyramid."""
     filename = _file('PerkinElmer-QPI/18-2470_2471_Scan1.qptiff')
@@ -16386,7 +16769,8 @@ def test_read_qpi() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_qpi_nopyramid() -> None:
     """Test read PerkinElmer-QPI, non Pyramid."""
     filename = _file(
@@ -16434,7 +16818,7 @@ def test_read_qpi_nopyramid() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_indica() -> None:
     """Test read Indica Labs pyramid."""
     # https://forum.image.sc/t/89191/4
@@ -16492,7 +16876,8 @@ def test_read_indica() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_CODECS or SKIP_FILE, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_avs() -> None:
     """Test read Argos AVS pyramid."""
     # https://github.com/openslide/openslide/issues/614
@@ -16558,10 +16943,8 @@ def test_read_avs() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_read_philips() -> None:
     """Test read Philips DP pyramid."""
     # https://camelyon17.grand-challenge.org/Data/
@@ -16641,10 +17024,8 @@ def test_read_philips() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_read_philips_issue249() -> None:
     """Test write_fsspec with Philips slide missing row of tiles."""
     # https://github.com/cgohlke/tifffile/issues/249
@@ -16715,10 +17096,8 @@ def test_read_philips_issue249() -> None:
             assert array_equal(zobj[:], image)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_read_philips_issue253() -> None:
     """Test read Philips DP pyramid with seemingly extra column of tiles."""
     # https://github.com/cgohlke/tifffile/issues/253
@@ -16795,10 +17174,8 @@ def test_read_philips_issue253() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_read_zif() -> None:
     """Test read Zoomable Image Format ZIF."""
     filename = _file('zif/ZoomifyImageExample.zif')
@@ -16837,7 +17214,8 @@ def test_read_zif() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_vsi() -> None:
     """Test read Olympus VSI."""
     filename = _file('VSI/brightfield.vsi')
@@ -16867,7 +17245,7 @@ def test_read_vsi() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_sis() -> None:
     """Test read Olympus SIS."""
     filename = _file('sis/4A5IE8EM_F00000409.tif')
@@ -16924,7 +17302,7 @@ def test_read_sis() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_sis_noini() -> None:
     """Test read Olympus SIS without INI tag."""
     filename = _file('sis/110.tif')
@@ -16961,7 +17339,7 @@ def test_read_sis_noini() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_sem_metadata() -> None:
     """Test read Zeiss SEM metadata."""
     # file from hyperspy tests
@@ -16997,7 +17375,7 @@ def test_read_sem_metadata() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_sem_bad_metadata() -> None:
     """Test read Zeiss SEM metadata with wrong length."""
     # reported by Klaus Schwarzburg on 8/27/2018
@@ -17025,7 +17403,7 @@ def test_read_sem_bad_metadata() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_fei_metadata() -> None:
     """Test read Helios FEI metadata."""
     # file from hyperspy tests
@@ -17054,7 +17432,9 @@ def test_read_fei_metadata() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_ram
+@requires_zarr
 def test_read_mmstack_multifile(caplog: pytest.LogCaptureFixture) -> None:
     """Test read MicroManager 2.0 multi-file, multi-position dataset."""
     # TODO: what version of MicroManager does not write corrupted files?
@@ -17108,7 +17488,8 @@ def test_read_mmstack_multifile(caplog: pytest.LogCaptureFixture) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_mmstack_mosaic(caplog: pytest.LogCaptureFixture) -> None:
     """Test read MicroManager 1.4 mosaic dataset."""
     filename = _file(
@@ -17164,7 +17545,8 @@ def test_read_mmstack_mosaic(caplog: pytest.LogCaptureFixture) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_mmstack_single() -> None:
     """Test read MicroManager single-file multi-region dataset."""
     filename = _file('MMStack/181003_multi_pos_time_course_1_MMStack.ome.tif')
@@ -17205,7 +17587,8 @@ def test_read_mmstack_single() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_mmstack_missing(caplog: pytest.LogCaptureFixture) -> None:
     """Test read MicroManager missing files and pages in dataset."""
     filename = _file('MMStack/movie_9_MMStack.ome.tif')
@@ -17268,7 +17651,8 @@ def test_read_mmstack_missing(caplog: pytest.LogCaptureFixture) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_mmstack_bytesio(caplog: pytest.LogCaptureFixture) -> None:
     """Test read MicroManager missing data in BytesIO."""
     filename = _file('MMStack/movie_9_MMStack.ome.tif')
@@ -17312,7 +17696,8 @@ def test_read_mmstack_bytesio(caplog: pytest.LogCaptureFixture) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_mmstack_missing_sbs(caplog: pytest.LogCaptureFixture) -> None:
     """Test read MicroManager dataset with missing data."""
     # https://github.com/cgohlke/tifffile/issues/187
@@ -17363,7 +17748,8 @@ def test_read_mmstack_missing_sbs(caplog: pytest.LogCaptureFixture) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_read_mmstack_trzc() -> None:
     """Test read MicroManager 6 dimensional dataset."""
     filename = _file(
@@ -17417,7 +17803,7 @@ def test_read_mmstack_trzc() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_mmstack_zstep_str() -> None:
     """Test read MM v1.4 MMStack where z-step_um is JSON string."""
     # https://github.com/cgohlke/tifffile/issues/334
@@ -17457,7 +17843,7 @@ def test_read_mmstack_zstep_str() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ndtiff_magellanstack() -> None:
     """Test read NDTiffStorage/MagellanStack."""
     # https://github.com/cgohlke/tifffile/issues/23
@@ -17486,7 +17872,7 @@ def test_read_ndtiff_magellanstack() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ndtiff_v2() -> None:
     """Test read NDTiffStorage v2."""
     filename = _file(
@@ -17522,7 +17908,7 @@ def test_read_ndtiff_v2() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ndtiff_tiled() -> None:
     """Test read NDTiffStorage v2 tiled."""
     filename = _file(
@@ -17555,7 +17941,7 @@ def test_read_ndtiff_tiled() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ndtiff_v3() -> None:
     """Test read NDTiffStorage v3."""
     filename = _file(
@@ -17593,7 +17979,7 @@ def test_read_ndtiff_v3() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ndtiff_tcz() -> None:
     """Test read NDTiffStorage v3 with squeezed axes."""
     filename = _file(
@@ -17635,7 +18021,7 @@ def test_read_ndtiff_tcz() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ndtiff_bytesio(caplog: pytest.LogCaptureFixture) -> None:
     """Test read NDTiffStorage v3 with BytesIO."""
     filename = _file(
@@ -17667,7 +18053,7 @@ def test_read_ndtiff_bytesio(caplog: pytest.LogCaptureFixture) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ndtiff_multichannel() -> None:
     """Test read NDTiffStorage v3 with channel names."""
     filename = _file(
@@ -17709,7 +18095,7 @@ def test_read_ndtiff_multichannel() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ndtiff_labeled_positions() -> None:
     """Test read NDTiffStorage v3 with string position labels."""
     filename = _file(
@@ -17731,7 +18117,7 @@ def test_read_ndtiff_labeled_positions() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_ndtiff_unordered_axes(caplog: pytest.LogCaptureFixture) -> None:
     """Test read NDTiffStorage with unordered axes_dict keys."""
     # https://github.com/cgohlke/tifffile/issues/311
@@ -17769,7 +18155,8 @@ def test_read_ndtiff_unordered_axes(caplog: pytest.LogCaptureFixture) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
 def test_read_zarr() -> None:
     """Test read TIFF with zarr."""
     filename = _file('imagecodecs/gray.u1.tif')
@@ -17784,7 +18171,8 @@ def test_read_zarr() -> None:
         store.close()
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
 @pytest.mark.xfail(reason='LRUStoreCache not available in Zarr 3')
 def test_read_zarr_lrucache() -> None:
     """Test read TIFF with zarr LRUStoreCache."""
@@ -17803,7 +18191,8 @@ def test_read_zarr_lrucache() -> None:
         store.close()
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
 def test_read_zarr_multifile() -> None:
     """Test read multifile OME-TIFF with zarr."""
     filename = _file('OME/multifile/multifile-Z1.ome.tiff')
@@ -17818,7 +18207,8 @@ def test_read_zarr_multifile() -> None:
         store.close()
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
 @pytest.mark.parametrize('multiscales', [None, False, True])
 def test_read_zarr_multiscales(*, multiscales: bool | None) -> None:
     """Test Zarr store multiscales parameter."""
@@ -17852,7 +18242,8 @@ def test_read_zarr_multiscales(*, multiscales: bool | None) -> None:
             del z
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
 def test_read_zarr_level() -> None:
     """Test Zarr store of level."""
     filename = _file('tifffile/multiscene_pyramidal.ome.tif')
@@ -17867,7 +18258,8 @@ def test_read_zarr_level() -> None:
     assert array_equal(image, data)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 @pytest.mark.parametrize('superres', [0, 1, 3])
 def test_read_eer(caplog: pytest.LogCaptureFixture, superres: int) -> None:
     """Test read EER superresolution."""
@@ -17963,7 +18355,8 @@ def test_read_eer(caplog: pytest.LogCaptureFixture, superres: int) -> None:
                 )
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_eer_integrate(caplog: pytest.LogCaptureFixture) -> None:
     """Test read EER with integrated image."""
     filename = _file('EER/with_thumbnail.eer')
@@ -18027,7 +18420,7 @@ def test_read_eer_integrate(caplog: pytest.LogCaptureFixture) -> None:
         assert series[0].asarray().sum(dtype=numpy.uint32) == 226656
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_astrotiff(caplog: pytest.LogCaptureFixture) -> None:
     """Test read AstroTIFF with FITS metadata."""
     # https://astro-tiff.sourceforge.io/
@@ -18057,7 +18450,7 @@ def test_read_astrotiff(caplog: pytest.LogCaptureFixture) -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_streak() -> None:
     """Test read Hamamatus Streak file."""
     filename = _file('HamamatsuStreak/hamamatsu_streak.tif')
@@ -18093,7 +18486,7 @@ def test_read_streak() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_agilent() -> None:
     """Test read Agilent Technologies file."""
     filename = _file('Agilent/SG11410002_253174651388_S001.tif')
@@ -18124,7 +18517,7 @@ def test_read_agilent() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_read_nuvu() -> None:
     """Test read Nuvu camera file."""
     filename = _file('Nuvu/hluc-lumi-5s_0.tif')
@@ -18155,7 +18548,8 @@ def test_read_nuvu() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_dicom() -> None:
     """Test read DICOM-TIFF file."""
     filename = _file('DICOM-TIFF/0fd90949-6138-4e07-91a2-38bb068331e9.dcm')
@@ -18185,7 +18579,8 @@ def test_read_dicom() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_dicom_jpeg2000_ycbcr() -> None:
     """Test read DICOM-TIFF file with JPEG 2000 YCbCr compression."""
     # this was rejected previously because subsampling would not work
@@ -18210,7 +18605,8 @@ def test_read_dicom_jpeg2000_ycbcr() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_read_flimage() -> None:
     """Test read FLImage file."""
     # https://github.com/ryoheiyasuda/FLIMage_public
@@ -18265,7 +18661,8 @@ def test_read_flimage() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
 @pytest.mark.parametrize('chunkmode', [0, 2])
 def test_read_selection(chunkmode: int) -> None:
     """Test read selection via imread."""
@@ -18309,7 +18706,8 @@ def test_read_selection(chunkmode: int) -> None:
     )
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
 @pytest.mark.parametrize('out', [None, 'empty', 'memmap', 'name'])
 def test_read_selection_out(out: str | None) -> None:
     """Test read selection via imread into out."""
@@ -18338,7 +18736,9 @@ def test_read_selection_out(out: str | None) -> None:
     del image  # close memmap
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
+@requires_codec()
 def test_read_selection_filesequence() -> None:
     """Test read selection from file sequence via imread."""
     filename = _files('TiffSequence/*.tif')
@@ -19189,7 +19589,8 @@ def test_write_invalid_samples(samples: int) -> None:
             imwrite(filename, data, photometric='rgb')
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 @pytest.mark.parametrize('tile', [False, True])
 @pytest.mark.parametrize(
     'codec',
@@ -19275,7 +19676,7 @@ def test_write_codecs(mode: str, *, tile: bool, codec: str) -> None:
             assert array_equal(im, numpy.squeeze(image))
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 @pytest.mark.parametrize('mode', ['gray', 'rgb', 'planar'])
 @pytest.mark.parametrize('tile', [False, True])
 @pytest.mark.parametrize(
@@ -19824,7 +20225,7 @@ def test_write_append_nontif() -> None:
                 pass
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_write_append_lsm() -> None:
     """Test fail to append to LSM file."""
     filename = _file('lsm/take1.lsm')
@@ -19833,7 +20234,7 @@ def test_write_append_lsm() -> None:
             pass
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_write_append_create() -> None:
     """Test append to non-existing file."""
     with TempFileName('write_append_create') as filename:
@@ -19932,7 +20333,8 @@ def test_write_append_bytesio() -> None:
         assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_write_roundtrip_filename() -> None:
     """Test write and read using file name."""
     data = imread(_file('tifffile/generic_series.tif'))
@@ -19941,7 +20343,8 @@ def test_write_roundtrip_filename() -> None:
         assert array_equal(imread(filename), data)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_write_roundtrip_openfile() -> None:
     """Test write and read using open file."""
     pad = b'0' * 7
@@ -19956,7 +20359,8 @@ def test_write_roundtrip_openfile() -> None:
             assert array_equal(imread(fh), data)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_write_roundtrip_bytesio() -> None:
     """Test write and read using BytesIO."""
     pad = b'0' * 7
@@ -20459,7 +20863,7 @@ def test_write_resolution_unit() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_CODECS, reason=REASON)
+@requires_codec()
 @pytest.mark.parametrize('bps', [1, 2, 4, 7, 8])
 @pytest.mark.parametrize('dtype', [numpy.uint8, numpy.uint16, numpy.uint32])
 def test_write_bitspersample(bps: int, dtype: DTypeLike) -> None:
@@ -20479,7 +20883,7 @@ def test_write_bitspersample(bps: int, dtype: DTypeLike) -> None:
         assert array_equal(imread(filename), data)
 
 
-@pytest.mark.skipif(SKIP_CODECS, reason=REASON)
+@requires_codec()
 @pytest.mark.parametrize('byteorder', ['<', '>'])
 @pytest.mark.parametrize('dtype', ['<u2', '>u2'])
 @pytest.mark.parametrize(
@@ -20750,9 +21154,8 @@ def test_write_compression_none() -> None:
 
 # @pytest.mark.parametrize('optimize', [None, False, True])
 # @pytest.mark.parametrize('smoothing', [None, 10])
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available, reason=REASON
-)
+@requires_file
+@requires_codec('jpeg')
 @pytest.mark.parametrize('subsampling', ['444', '422', '420', '411'])
 @pytest.mark.parametrize('dtype', [numpy.uint8, numpy.uint16])
 def test_write_compression_jpeg(dtype: DTypeLike, subsampling: str) -> None:
@@ -20889,9 +21292,7 @@ def test_write_compression_lzma(dtype: DTypeLike) -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_CODECS or not imagecodecs.ZSTD.available, reason=REASON
-)
+@requires_codec('zstd')
 @pytest.mark.parametrize('dtype', [numpy.uint8, bool])
 def test_write_compression_zstd(dtype: DTypeLike) -> None:
     """Test write ZSTD compression."""
@@ -20924,9 +21325,7 @@ def test_write_compression_zstd(dtype: DTypeLike) -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_CODECS or not imagecodecs.WEBP.available, reason=REASON
-)
+@requires_codec('webp')
 def test_write_compression_webp() -> None:
     """Test write WEBP compression."""
     data = WRITE_DATA.astype(numpy.uint8).reshape((219, 301, 3))
@@ -20954,9 +21353,7 @@ def test_write_compression_webp() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_CODECS or not imagecodecs.JPEG2K.available, reason=REASON
-)
+@requires_codec('jpeg2k')
 def test_write_compression_jpeg2k() -> None:
     """Test write JPEG 2000 compression."""
     data = WRITE_DATA.astype(numpy.uint8).reshape((219, 301, 3))
@@ -20984,9 +21381,7 @@ def test_write_compression_jpeg2k() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(
-    SKIP_CODECS or not imagecodecs.JPEGXL.available, reason=REASON
-)
+@requires_codec('jpegxl')
 def test_write_compression_jpegxl() -> None:
     """Test write JPEG XL compression."""
     data = WRITE_DATA.astype(numpy.uint8).reshape((219, 301, 3))
@@ -21014,7 +21409,7 @@ def test_write_compression_jpegxl() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_CODECS, reason=REASON)
+@requires_codec()
 @pytest.mark.parametrize('compression', [None, 'deflate', 'zstd'])
 def test_write_compression_lerc(compression: str | None) -> None:
     """Test write LERC compression."""
@@ -21061,7 +21456,8 @@ def test_write_compression_lerc(compression: str | None) -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_write_compression_jetraw() -> None:
     """Test write Jetraw compression."""
     try:
@@ -21115,7 +21511,7 @@ def test_write_compression_jetraw() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_CODECS, reason=REASON)
+@requires_codec()
 @pytest.mark.parametrize('dtype', [numpy.int8, numpy.uint8, bool])
 @pytest.mark.parametrize('tile', [None, (16, 16)])
 def test_write_compression_packbits(
@@ -21240,7 +21636,7 @@ def test_write_compression_predictor() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_CODECS, reason=REASON)
+@requires_codec()
 @pytest.mark.parametrize('dtype', [numpy.uint16, numpy.float32])
 def test_write_compression_predictor_tiled(dtype: DTypeLike) -> None:
     """Test write horizontal differencing with tiles."""
@@ -22298,7 +22694,7 @@ def test_write_extrasamples_planar_rgb() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_CODECS, reason=REASON)
+@requires_codec()
 def test_write_iccprofile() -> None:
     """Test write RGB with ICC profile."""
     data = random_data(numpy.uint8, (219, 301, 3))
@@ -22325,7 +22721,8 @@ def test_write_iccprofile() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_write_cfa() -> None:
     """Test write uncompressed CFA image."""
     # TODO: write a valid TIFF/EP file
@@ -22945,7 +23342,7 @@ def test_write_volumetric_tiled() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_CODECS, reason=REASON)
+@requires_codec()
 def test_write_volumetric_tiled_png() -> None:
     """Test write tiled volume using an image compressor."""
     data = random_data(numpy.uint8, (16, 64, 96, 3))
@@ -23155,7 +23552,7 @@ def test_write_volumetric_tiled_contig_rgb() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_LARGE, reason=REASON)
+@requires_ram
 def test_write_volumetric_tiled_contig_rgb_empty() -> None:
     """Test write empty 6D array as contig RGB volumes."""
     shape = (2, 3, 256, 64, 96, 3)
@@ -23223,7 +23620,7 @@ def test_write_volumetric_striped() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_CODECS, reason=REASON)
+@requires_codec()
 def test_write_volumetric_striped_png() -> None:
     """Test write tiled volume using an image compressor."""
     data = random_data(numpy.uint8, (15, 63, 95, 3))
@@ -23334,7 +23731,7 @@ def test_write_volumetric_striped_contig_rgb() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_LARGE, reason=REASON)
+@requires_ram
 def test_write_volumetric_striped_contig_rgb_empty() -> None:
     """Test write empty 6D array as contig RGB volumes."""
     shape = (2, 3, 15, 63, 95, 3)
@@ -23402,7 +23799,7 @@ def test_write_contiguous() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_LARGE, reason=REASON)
+@requires_ram
 def test_write_3gb() -> None:
     """Test write 3 GB non-BigTIFF file."""
     # https://github.com/blink1073/tifffile/issues/47
@@ -23416,7 +23813,7 @@ def test_write_3gb() -> None:
             assert not tif.is_bigtiff
 
 
-@pytest.mark.skipif(SKIP_LARGE, reason=REASON)
+@requires_ram
 def test_write_6gb() -> None:
     """Test write 6 GB non-BigTIFF file."""
     # https://stackoverflow.com/questions/74930263
@@ -23440,7 +23837,7 @@ def test_write_6gb() -> None:
         # assert array_equal(data, image)
 
 
-@pytest.mark.skipif(SKIP_LARGE, reason=REASON)
+@requires_ram
 def test_write_5gb_fails() -> None:
     """Test data too large for non-BigTIFF file."""
     # TiffWriter should fail without bigtiff parameter
@@ -23453,7 +23850,7 @@ def test_write_5gb_fails() -> None:
     # TODO: test 'unclosed file' not in capsys
 
 
-@pytest.mark.skipif(SKIP_LARGE, reason=REASON)
+@requires_ram
 def test_write_5gb_bigtiff() -> None:
     """Test write 5GB BigTiff file."""
     data = numpy.empty((640, 1024, 1024), dtype=numpy.float64)
@@ -23511,7 +23908,7 @@ def test_write_palette(dtype: DTypeLike, compression: int) -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_write_palette_django() -> None:
     """Test write palette read from existing file."""
     filename = _file('django.tiff')
@@ -23546,7 +23943,7 @@ def test_write_palette_django() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_write_multiple_series() -> None:
     """Test write multiple data into one file using various options."""
     data1 = imread(_file('ome/multi-channel-4D-series.ome.tif'))
@@ -23686,9 +24083,8 @@ def test_write_multiple_series() -> None:
         )
 
 
-@pytest.mark.skipif(
-    SKIP_LARGE or SKIP_CODECS or not imagecodecs.PNG.available, reason=REASON
-)
+@requires_codec('png')
+@requires_ram
 def test_write_multithreaded() -> None:
     """Test write large tiled multithreaded."""
     data = (
@@ -23716,7 +24112,7 @@ def test_write_multithreaded() -> None:
             assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_ZARR, reason=REASON)
+@requires_zarr
 def test_write_zarr() -> None:
     """Test write to TIFF via Zarr interface."""
     with TempFileName('write_zarr', ext='.ome.tif') as filename:
@@ -23784,10 +24180,9 @@ def test_write_zarr() -> None:
                 z = zarr.open(store, mode='r+')
 
 
-@pytest.mark.skipif(
-    SKIP_HTTP or SKIP_ZARR or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_zarr
+@requires_http
+@requires_codec('jpeg')
 @pytest.mark.parametrize('byteorder', ['<', '>'])
 @pytest.mark.parametrize('version', [0, 1])
 @pytest.mark.parametrize('zarr_format', [2, 3])
@@ -23951,7 +24346,8 @@ def test_write_fsspec(
             )
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
 @pytest.mark.parametrize('version', [0, 1])
 @pytest.mark.parametrize('chunkmode', [0, 2])
 @pytest.mark.parametrize('zarr_format', [2, 3])
@@ -23983,10 +24379,10 @@ def test_write_fsspec_multifile(
         assert array_equal(zobj[:], data)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_LARGE or SKIP_CODECS or SKIP_ZARR,
-    reason=REASON,
-)
+@requires_file
+@requires_ram
+@requires_zarr
+@requires_codec()
 @pytest.mark.parametrize('zarr_format', [2, 3])
 @pytest.mark.parametrize('version', [1])  # 0,
 def test_write_fsspec_sequence(zarr_format: int, version: int) -> None:
@@ -24025,7 +24421,8 @@ def test_write_fsspec_sequence(zarr_format: int, version: int) -> None:
         assert array_equal(zobj[:], data)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
 @pytest.mark.parametrize('zarr_format', [2, 3])
 def test_write_tiff2fsspec(zarr_format: int) -> None:
     """Test tiff2fsspec function."""
@@ -24059,7 +24456,7 @@ def test_write_tiff2fsspec(zarr_format: int) -> None:
             )
 
 
-@pytest.mark.skipif(SKIP_ZARR, reason=REASON)
+@requires_zarr
 def test_write_numcodecs() -> None:
     """Test write Zarr with numcodecs.Tiff."""
     from tifffile import numcodecs
@@ -24090,7 +24487,7 @@ def test_write_numcodecs() -> None:
         assert array_equal(z[:], data)
 
 
-@pytest.mark.skipif(SKIP_ZARR, reason=REASON)
+@requires_zarr
 def test_write_zarr_codec() -> None:
     """Test write Zarr with zarr.Tiff."""
     from tifffile.zarr import Tiff, register_codec
@@ -24256,7 +24653,7 @@ def test_write_imagej_colormap(
         assert_valid_tiff(filename)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_write_imagej_ijmetadata_tag() -> None:
     """Test write and read IJMetadata tag."""
     filename = _file('imagej/IJMetadata.tif')
@@ -24318,7 +24715,7 @@ def test_write_imagej_ijmetadata_tag() -> None:
     assert_valid_tiff(filename)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_write_imagej_roundtrip() -> None:
     """Test ImageJ metadata survive read/write roundtrip."""
     filename = _file('imagej/IJMetadata.tif')
@@ -24484,7 +24881,7 @@ def test_write_imagej_bigtiff() -> None:
             )
 
 
-@pytest.mark.skipif(SKIP_LARGE, reason=REASON)
+@requires_ram
 def test_write_imagej_raw() -> None:
     """Test write ImageJ 5 GB raw file."""
     data = numpy.empty((1280, 1, 1024, 1024), dtype=numpy.float32)
@@ -24657,7 +25054,7 @@ def test_write_ome_enable() -> None:
             assert tif.is_ome
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 @pytest.mark.parametrize(
     'method', ['manual', 'copy', 'iter', 'compression', 'xml', 'dask']
 )
@@ -24846,10 +25243,8 @@ def test_write_ome_manual(*, contiguous: bool) -> None:
         assert_valid_tiff(filename)
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_rewrite_ome() -> None:
     """Test rewrite multi-series, pyramidal OME-TIFF."""
     # https://github.com/cgohlke/tifffile/issues/156
@@ -24913,10 +25308,9 @@ def test_rewrite_ome() -> None:
                         assert level.keyframe.hash == level_copy.keyframe.hash
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or SKIP_LARGE or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
+@requires_ram
 def test_write_ome_copy() -> None:
     """Test write pyramidal OME-TIFF by copying compressed tiles from SVS."""
 
@@ -25008,10 +25402,8 @@ def test_write_ome_copy() -> None:
                     assert level_.keyframe.subfiletype == FILETYPE.REDUCEDIMAGE
 
 
-@pytest.mark.skipif(
-    SKIP_FILE or SKIP_CODECS or not imagecodecs.JPEG.available,
-    reason=REASON,
-)
+@requires_file
+@requires_codec('jpeg')
 def test_write_geotiff_copy() -> None:
     """Test write a copy of striped, compressed GeoTIFF."""
 
@@ -25139,7 +25531,9 @@ def test_write_open_mode(ext: str) -> None:
             imwrite(filename, data, mode='w' + ext, append=True)  # type: ignore[arg-type]
 
 
-@pytest.mark.skipif(SKIP_ZARR or SKIP_DASK or SKIP_CODECS, reason=REASON)
+@requires_zarr
+@requires_dask
+@requires_codec()
 @pytest.mark.parametrize('atype', ['numpy', 'dask', 'zarr'])
 @pytest.mark.parametrize('compression', [None, 'zlib'])
 @pytest.mark.parametrize('tiled', [None, False, True])
@@ -25339,14 +25733,16 @@ def assert_embed_micromanager(tif: TiffFile) -> None:
     assert__str__(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_embed_tif_filename() -> None:
     """Test embedded TIFF from filename."""
     with TiffFile(EMBED_NAME, offset=EMBED_OFFSET, size=EMBED_SIZE) as tif:
         assert_embed_tif(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_embed_tif_openfile() -> None:
     """Test embedded TIFF from file handle."""
     with (
@@ -25356,7 +25752,8 @@ def test_embed_tif_openfile() -> None:
         assert_embed_tif(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_embed_tif_openfile_seek() -> None:
     """Test embedded TIFF from sought file handle."""
     with open(EMBED_NAME, 'rb') as fh:
@@ -25365,7 +25762,8 @@ def test_embed_tif_openfile_seek() -> None:
             assert_embed_tif(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_embed_tif_filehandle() -> None:
     """Test embedded TIFF from FileHandle."""
     with (
@@ -25375,7 +25773,8 @@ def test_embed_tif_filehandle() -> None:
         assert_embed_tif(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_embed_tif_bytesio() -> None:
     """Test embedded TIFF from BytesIO."""
     with open(EMBED_NAME, 'rb') as fh:
@@ -25384,14 +25783,14 @@ def test_embed_tif_bytesio() -> None:
         assert_embed_tif(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_embed_mm_filename() -> None:
     """Test embedded MicroManager TIFF from file name."""
     with TiffFile(EMBED_NAME, offset=EMBED_OFFSET1, size=EMBED_SIZE1) as tif:
         assert_embed_micromanager(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_embed_mm_openfile() -> None:
     """Test embedded MicroManager TIFF from file handle."""
     with (
@@ -25401,7 +25800,7 @@ def test_embed_mm_openfile() -> None:
         assert_embed_micromanager(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_embed_mm_openfile_seek() -> None:
     """Test embedded MicroManager TIFF from sought file handle."""
     with open(EMBED_NAME, 'rb') as fh:
@@ -25410,7 +25809,7 @@ def test_embed_mm_openfile_seek() -> None:
             assert_embed_micromanager(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_embed_mm_filehandle() -> None:
     """Test embedded MicroManager TIFF from FileHandle."""
     with (
@@ -25420,7 +25819,7 @@ def test_embed_mm_filehandle() -> None:
         assert_embed_micromanager(tif)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_embed_mm_bytesio() -> None:
     """Test embedded MicroManager TIFF from BytesIO."""
     with open(EMBED_NAME, 'rb') as fh:
@@ -25444,7 +25843,8 @@ def test_sequence_stream_list() -> None:
         imread(files)  # type: ignore[arg-type]
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 @pytest.mark.parametrize('case', [0, 1, 2, 3])
 def test_sequence_glob_pattern(case: int) -> None:
     """Test TiffSequence with glob pattern without axes pattern."""
@@ -25492,7 +25892,8 @@ def test_sequence_glob_pattern(case: int) -> None:
     assert__repr__(tifs)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_sequence_name_list() -> None:
     """Test TiffSequence with list of file names without pattern."""
     filename = [
@@ -25515,7 +25916,7 @@ def test_sequence_name_list() -> None:
     assert__repr__(tifs)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_sequence_oif_series() -> None:
     """Test TiffSequence with files from Olympus OIF, memory mapped."""
     filename = _files(
@@ -25539,7 +25940,8 @@ def test_sequence_oif_series() -> None:
     assert__repr__(tifs)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_sequence_leica_series() -> None:
     """Test TiffSequence with Leica TIFF series, memory mapped."""
     filename = _files('leicaseries/Series019_*.tif')
@@ -25560,7 +25962,8 @@ def test_sequence_leica_series() -> None:
     del data
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_sequence_zip_container() -> None:
     """Test TiffSequence with glob pattern without axes pattern."""
     filename = _file('TiffSequence.zip')
@@ -25577,7 +25980,9 @@ def test_sequence_zip_container() -> None:
     assert array_equal(data, imread(container=filename))
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_ram
+@requires_codec()
 def test_sequence_wells_axesorder() -> None:
     """Test FileSequence with well plates and axes reorder."""
     # https://bbbc.broadinstitute.org/BBBC006
@@ -25605,7 +26010,8 @@ def test_sequence_wells_axesorder() -> None:
             assert array_equal(data, zarr.open(store, mode='r'))
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 @pytest.mark.parametrize('tiled', [False, True])
 def test_sequence_tiled(*, tiled: bool) -> None:
     """Test FileSequence with tiled OME-TIFFs."""
@@ -25818,7 +26224,7 @@ def test_sequence_missing_chunks(out: str | None, *, tiled: bool) -> None:
             del data
 
 
-@pytest.mark.skipif(SKIP_ZARR, reason=REASON)
+@requires_zarr
 def test_sequence_store_dimension_names() -> None:
     """Test ZarrFileSequenceStore dimension_names."""
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -25881,7 +26287,7 @@ async def _store_copy(store: Any, target: Any) -> None:
         await target.set(key, await store.get(key, prototype))
 
 
-@pytest.mark.skipif(SKIP_ZARR, reason=REASON)
+@requires_zarr
 @pytest.mark.parametrize('chunkmode', [0, 2])
 def test_zarr_store_listing(chunkmode: int) -> None:
     """Test ZarrTiffStore lists existing chunk keys."""
@@ -25955,7 +26361,7 @@ def test_zarr_store_listing(chunkmode: int) -> None:
             assert array_equal(copied, expected)
 
 
-@pytest.mark.skipif(SKIP_ZARR, reason=REASON)
+@requires_zarr
 def test_zarr_store_listing_multiscales() -> None:
     """Test ZarrTiffStore lists chunk keys of multiscales group."""
     import asyncio
@@ -25981,7 +26387,7 @@ def test_zarr_store_listing_multiscales() -> None:
             assert len(asyncio.run(_store_list_all(store))) == 3 + 4 + 4
 
 
-@pytest.mark.skipif(SKIP_ZARR, reason=REASON)
+@requires_zarr
 def test_sequence_store_listing() -> None:
     """Test ZarrFileSequenceStore lists existing chunk keys."""
     import asyncio
@@ -26016,7 +26422,101 @@ def test_sequence_store_listing() -> None:
         tifs.close()
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+def _assert_store_byte_ranges(store: Any, key: str) -> None:
+    """Assert store returns requested byte ranges of value."""
+    from zarr.abc.store import (
+        OffsetByteRequest,
+        RangeByteRequest,
+        SuffixByteRequest,
+    )
+    from zarr.core.buffer import default_buffer_prototype
+
+    prototype = default_buffer_prototype()
+    value = asyncio.run(store.get(key, prototype)).to_bytes()
+    size = len(value)
+    assert size > 20
+    requests = {
+        None: value,
+        RangeByteRequest(4, 20): value[4:20],
+        RangeByteRequest(size - 4, size + 10): value[-4:],
+        OffsetByteRequest(8): value[8:],
+        OffsetByteRequest(size + 10): b'',
+        SuffixByteRequest(12): value[-12:],
+        SuffixByteRequest(0): b'',
+        SuffixByteRequest(size + 10): value,
+    }
+    buffers = asyncio.run(
+        store.get_partial_values(prototype, [(key, r) for r in requests])
+    )
+    for buffer, expected in zip(buffers, requests.values(), strict=True):
+        assert buffer.to_bytes() == expected
+
+
+@requires_zarr
+@pytest.mark.parametrize('chunkmode', [0, 2])
+def test_issue_zarr_store_byte_range(chunkmode: int) -> None:
+    """Test ZarrTiffStore supports byte range requests."""
+    # https://github.com/cgohlke/tifffile/issues/339
+    from zarr.abc.store import RangeByteRequest
+    from zarr.core.buffer import default_buffer_prototype
+
+    data = numpy.arange(40 * 50, dtype=numpy.uint16).reshape((40, 50))
+    data[:32, 32:] = 0
+
+    def tiles() -> Iterator[NDArray[Any] | None]:
+        padded = numpy.pad(data, ((0, 24), (0, 14)))
+        yield padded[:32, :32]
+        yield None
+        yield padded[32:, :32]
+        yield padded[32:, 32:]
+
+    with TempFileName(f'issue_zarr_store_byte_range_{chunkmode}') as filename:
+        imwrite(
+            filename,
+            tiles(),
+            shape=data.shape,
+            dtype=data.dtype,
+            tile=(32, 32),
+            photometric='minisblack',
+        )
+        with imread(filename, return_as='zarr', chunkmode=chunkmode) as store:
+            _assert_store_byte_ranges(store, 'zarr.json')
+            _assert_store_byte_ranges(store, 'c/0/0')
+            if not chunkmode:
+                missing = store.get(
+                    'c/0/1',
+                    default_buffer_prototype(),
+                    RangeByteRequest(0, 4),
+                )
+                assert asyncio.run(missing) is None
+            z = zarr.open(store, mode='r')
+            assert array_equal(z[:], data)
+            assert array_equal(z[5:37, 10:45], data[5:37, 10:45])
+            assert z[35, 42] == data[35, 42]
+
+
+@requires_zarr
+def test_issue_sequence_store_byte_range() -> None:
+    """Test ZarrFileSequenceStore supports byte range requests."""
+    # https://github.com/cgohlke/tifffile/issues/339
+    data = numpy.arange(2 * 16 * 16, dtype=numpy.uint16).reshape((2, 16, 16))
+    with tempfile.TemporaryDirectory() as tmpdir:
+        files = [os.path.join(tmpdir, f'{i}.tif') for i in range(2)]
+        for fname, frame in zip(files, data, strict=True):
+            imwrite(fname, frame)
+        tifs = TiffSequence(files)
+        with tifs.aszarr() as store:
+            _assert_store_byte_ranges(store, 'zarr.json')
+            _assert_store_byte_ranges(store, 'c/1/0/0')
+            z = zarr.open(store, mode='r')
+            assert array_equal(z[:], data)
+            assert array_equal(z[0, 3:11, 4:12], data[0, 3:11, 4:12])
+            assert z[1, 7, 9] == data[1, 7, 9]
+        tifs.close()
+
+
+@requires_file
+@requires_codec()
 def test_sequence_imread() -> None:
     """Test TiffSequence with imagecodecs.imread."""
     filename = _files('PNG/*.png')
@@ -26034,7 +26534,8 @@ def test_sequence_imread() -> None:
     del data
 
 
-@pytest.mark.skipif(SKIP_CODECS or SKIP_ZARR, reason=REASON)
+@requires_zarr
+@requires_codec()
 def test_sequence_imread_partial() -> None:
     """Test FileSequence with imagecodecs.imread wrapped in partial."""
     data = random_data(numpy.uint8, (2, 32, 31))
@@ -26056,7 +26557,7 @@ def test_sequence_imread_partial() -> None:
             assert 'imagecodecs_png' in fh.read()
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_sequence_imread_list() -> None:
     """Test imread with list of files."""
     files = _files('Nuvu/Sequence/*.tif')
@@ -26076,7 +26577,8 @@ def test_sequence_imread_list() -> None:
     assert imread(pattern, sort=False)[-1, 256, 256] == 1682
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_sequence_imread_glob() -> None:
     """Test imread function with glob pattern."""
     filename = _files('TiffSequence/*.tif')
@@ -26101,7 +26603,8 @@ def test_sequence_imread_glob() -> None:
             store.close()
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_CODECS, reason=REASON)
+@requires_file
+@requires_codec()
 def test_sequence_imread_one() -> None:
     """Test imread function with one item in sequence."""
     filename = _file('TiffSequence/AT3_1m4_01.tif')
@@ -26113,7 +26616,7 @@ def test_sequence_imread_one() -> None:
 # Test packages depending on tifffile
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_dependent_roifile() -> None:
     """Test roifile.ImagejRoi class."""
     roifile = pytest.importorskip('roifile')
@@ -26124,7 +26627,7 @@ def test_dependent_roifile() -> None:
         str(roi)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_dependent_lfdfiles() -> None:
     """Test lfdfiles conversion to TIFF."""
     lfdfiles = pytest.importorskip('lfdfiles')
@@ -26151,7 +26654,7 @@ def test_dependent_lfdfiles() -> None:
         assert ims.asarray().shape == (2, 1, 256, 256)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_dependent_cmapfile() -> None:
     """Test cmapfile.lsm2cmap."""
     cmapfile = pytest.importorskip('cmapfile')
@@ -26170,7 +26673,7 @@ def test_dependent_cmapfile() -> None:
             )
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_dependent_czifile() -> None:
     """Test czifile.CziFile."""
     # TODO: test LZW compressed czi file
@@ -26189,7 +26692,7 @@ def test_dependent_czifile() -> None:
         assert data[0, 0, 52, 182, 182, 0] == 10
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_dependent_oiffile() -> None:
     """Test oiffile.OifFile."""
     oiffile = pytest.importorskip('oiffile')
@@ -26212,7 +26715,8 @@ def test_dependent_oiffile() -> None:
         del data
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE, reason=REASON)
+@requires_file
+@requires_ram
 def test_dependent_tiffslide() -> None:
     """Test tiffslide package."""
     # https://github.com/bayer-science-for-a-better-life/tiffslide
@@ -26252,7 +26756,9 @@ def test_dependent_tiffslide() -> None:
         assert tuple(region2[25, 189]) == (245, 224, 226)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_LARGE or not IS_WIN, reason=REASON)
+@requires_file
+@requires_ram
+@pytest.mark.skipif(IS_WIN, reason=REASON)
 def test_dependent_opentile() -> None:
     """Test opentile package."""
     # https://github.com/imi-bigpicture/opentile
@@ -26321,7 +26827,8 @@ def test_dependent_opentile() -> None:
         )
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_DASK, reason=REASON)
+@requires_file
+@requires_dask
 def test_dependent_aicsimageio() -> None:
     """Test aicsimageio package."""
     # https://github.com/AllenCellModeling/aicsimageio
@@ -26350,7 +26857,8 @@ def test_dependent_aicsimageio() -> None:
     assert array_equal(lazy_t1.compute(), t1)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_DASK, reason=REASON)
+@requires_file
+@requires_dask
 def test_dependent_bioio() -> None:
     """Test bioio package."""
     # https://github.com/bioio-devs/bioio
@@ -26380,7 +26888,8 @@ def test_dependent_bioio() -> None:
     assert array_equal(lazy_t1.compute(), t1)
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_DASK, reason=REASON)
+@requires_file
+@requires_dask
 def test_dependent_bioio_issue54() -> None:
     """Test bioio-tifffile issue #54."""
     # https://github.com/bioio-devs/bioio-tifffile/issues/54
@@ -26393,7 +26902,7 @@ def test_dependent_bioio_issue54() -> None:
         assert da.shape == (1, 20, 30)
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_dependent_imageio() -> None:
     """Test imageio package."""
     # https://github.com/imageio/imageio/blob/master/tests/test_tifffile.py
@@ -26503,7 +27012,7 @@ def test_dependent_imageio() -> None:
             assert md['description'] == 'another desc'
 
 
-@pytest.mark.skipif(SKIP_FILE, reason=REASON)
+@requires_file
 def test_dependent_pims() -> None:
     """Test PIMS package."""
     # https://github.com/soft-matter/pims
@@ -26516,7 +27025,8 @@ def test_dependent_pims() -> None:
     ims.close()
 
 
-@pytest.mark.skipif(SKIP_FILE or SKIP_ZARR, reason=REASON)
+@requires_file
+@requires_zarr
 def test_dependent_kerchunk() -> None:
     """Test kerchunk package."""
     # https://github.com/fsspec/kerchunk/blob/main/tests/test_tiff.py
