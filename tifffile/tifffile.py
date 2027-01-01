@@ -1,6 +1,6 @@
 # tifffile.py
 
-# Copyright (c) 2008-2026, Christoph Gohlke
+# Copyright (c) 2008-2027, Christoph Gohlke
 # All rights reserved.
 #
 # Redistribution and use in source and binary forms, with or without
@@ -68,7 +68,7 @@ many proprietary metadata formats.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.12.12
+:Version: 2027.1.1
 :DOI: `10.5281/zenodo.6795860 <https://doi.org/10.5281/zenodo.6795860>`_
 
 Quickstart
@@ -102,8 +102,8 @@ This revision was tested with the following requirements and dependencies
 (other versions may work):
 
 - `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.11, 3.15.3 64-bit
-- `Numpy <https://pypi.org/project/numpy>`_ 2.5.5
-- `Imagecodecs <https://pypi.org/project/imagecodecs/>`_ 2026.11.11
+- `Numpy <https://pypi.org/project/numpy>`_ 2.6.0
+- `Imagecodecs <https://pypi.org/project/imagecodecs/>`_ 2027.1.1
   (required for encoding or decoding LZW, JPEG, etc. compressed segments)
 - `Xarray <https://pypi.org/project/xarray>`_ 2026.12.0
   (required only for reading xarray DataArrays)
@@ -111,13 +111,32 @@ This revision was tested with the following requirements and dependencies
   (required for plotting)
 - `Lxml <https://pypi.org/project/lxml/>`_ 6.2.1
   (required only for validating and printing XML)
-- `Zarr <https://pypi.org/project/zarr/>`_ 3.4.2
+- `Zarr <https://pypi.org/project/zarr/>`_ 3.5.0
   (required only for using Zarr stores)
 - `Kerchunk <https://pypi.org/project/kerchunk/>`_ 0.2.10
   (required only for opening ReferenceFileSystem files)
 
 Revisions
 ---------
+
+2027.1.1
+
+- Work around Bio-Formats writing planar JPEG without correct subsampling.
+- Raise TiffFileError if decoded image segments have wrong sample count.
+- Require imagecodecs >= 2027.1.1 for JPEG XL (breaking).
+- Support JPEG XL extra samples.
+- Support byte range requests in Zarr stores (#339, #340).
+- Limit output size and memory usage of fallback PackBits decoder (#343).
+- Do not apply JPEG 2000 component transform to non-RGB images.
+- Work around NZAcquire storing RGB string inline in NDPI tag 65459 (#333).
+- Fix infinite loop iterating pages of circular IFD chain (#344).
+- Fix bit order writing bilevel images with contiguous samples (#342).
+- Fix bitspersample argument not passed to JPEG 2000 and JPEG XL encoders.
+- Fix data type of decoded image segments not matching page.
+- Fix TiffWriter.write modifying compressionargs argument.
+- Fix reading empty strings in NDPI tags.
+- Fix TiffTag.overwrite storing short strings inline in NDPI files.
+- Fix imshow of boolean RGB images.
 
 2026.12.12
 
@@ -797,7 +816,7 @@ Inspect the TIFF file from the command line::
 
 from __future__ import annotations
 
-__version__ = '2026.12.12'
+__version__ = '2027.1.1'
 
 __all__ = [
     'CHUNKMODE',
@@ -2118,8 +2137,8 @@ class TiffWriter:
                 possible.
                 Valid values are 1-8 for uint8, 9-16 for uint16, and 17-32
                 for uint32.
-                This setting cannot be used with compression, contiguous
-                series, or empty files.
+                This setting cannot be used with contiguous series, empty
+                files, or compression other than JPEG, JPEG 2000, and JPEG XL.
                 The value is written to the BitsPerSample tag.
             compression:
                 Compression scheme used on image data.
@@ -2600,11 +2619,11 @@ class TiffWriter:
             compressiontag = 1
             compression = False
 
-        if compressionargs is None:
+        if compressionargs is None or compressiontag == 1:
             compressionargs = {}
-        if compressiontag == 1:
-            compressionargs = {}
-        elif compressiontag in {33003, 33004, 33005, 34712}:
+        else:
+            compressionargs = compressionargs.copy()
+        if compressiontag in {33003, 33004, 33005, 34712}:
             # JPEG2000: use J2K instead of JP2
             compressionargs['codecformat'] = 0  # OPJ_CODEC_J2K
         elif compressiontag == 52546:
@@ -3010,6 +3029,13 @@ class TiffWriter:
             ):
                 msg = f'{bitspersample=} out of range of {datadtype=}'
                 raise ValueError(msg)
+            if (
+                datadtype.kind in 'iu'
+                and bitspersample != datadtype.itemsize * 8
+            ):
+                compressionargs.setdefault('bitspersample', bitspersample)
+            if compressiontag not in {50002, 52546}:
+                compressionargs.setdefault('mct', photometric == RGB)
         elif bitspersample is None:
             bitspersample = datadtype.itemsize * 8
         elif (
@@ -3587,7 +3613,10 @@ class TiffWriter:
                 def compressionfunc1(
                     data: Any, axis: int = compressionaxis
                 ) -> bytes:
-                    return numpy.packbits(data, axis=axis).tobytes()
+                    if axis == -2:
+                        # samples are interleaved within rows
+                        data = data.reshape((*data.shape[:-2], -1))
+                    return numpy.packbits(data, axis=-1).tobytes()
 
                 compressionfunc = compressionfunc1
 
@@ -3599,7 +3628,9 @@ class TiffWriter:
                     axis: int = compressionaxis,
                     kwargs: Any = compressionargs,
                 ) -> bytes:
-                    data = numpy.packbits(data, axis=axis).tobytes()
+                    if axis == -2:
+                        data = data.reshape((*data.shape[:-2], -1))
+                    data = numpy.packbits(data, axis=-1).tobytes()
                     return compressor(data, **kwargs)
 
                 compressionfunc = compressionfunc2
@@ -3610,6 +3641,31 @@ class TiffWriter:
 
         elif compression:
             compressor = TIFF.COMPRESSORS[compressiontag]
+
+            if compressiontag in {50002, 52546}:
+                # JPEGXL
+                # DNG readers expect LINEAR_RAW stored as RGB
+                isrgb = storedshape.contig_samples > 2 and photometric in {
+                    RGB,
+                    PHOTOMETRIC.LINEAR_RAW,
+                }
+                compressionargs.setdefault(
+                    'photometric', 'rgb' if isrgb else 'gray'
+                )
+                compressionargs.setdefault(
+                    'frames', len(tile) == 3 and tile[0] > 1
+                )
+                extra = storedshape.contig_samples - (3 if isrgb else 1)
+                if extra > 0 and 'hasalpha' not in compressionargs:
+                    # negative if sample is color in TIFF but extra in JXL
+                    index = storedshape.extrasamples - extra
+                    if extrasamples and index >= 0:
+                        extrasample = int(extrasamples[index])
+                    else:
+                        extrasample = (
+                            2 if photometric == RGB and extra == 1 else 0
+                        )
+                    compressionargs.setdefault('extrasample', extrasample)
 
             if compressiontag == 32773:
                 # PackBits
@@ -7053,6 +7109,27 @@ class TiffPage:
 
             decompress = decompress_webp_rgba
 
+        elif (
+            self.compression in {50002, 52546}
+            and self.planarconfig == 1
+            and len(self.extrasamples) == 1
+            and self.extrasamples[0] in {1, 2}
+        ):
+            # libjxl may strip all-opaque alpha channel
+            alphasamples = self.samplesperpixel
+            colorndim = 3 if self.tiledepth > 1 else 2
+
+            def decompress_jpegxl_alpha(data, out=None, **kwargs):
+                result = imagecodecs.jpegxl_decode(data, out=out)
+                nsamples = 1 if result.ndim == colorndim else result.shape[-1]
+                if nsamples == alphasamples - 1:
+                    result = imagecodecs.jpegxl_decode(
+                        data, hasalpha=True, out=out
+                    )
+                return result
+
+            decompress = decompress_jpegxl_alpha
+
         # normalize segments shape to [depth, length, width, contig]
         if self.is_tiled:
             stshape = (
@@ -7465,7 +7542,8 @@ class TiffPage:
             return cache(decode_ccitt)
 
         if self.compression in TIFF.IMAGE_COMPRESSIONS:
-            # presume codecs always return correct dtype, native byte order...
+            # presume codecs always return native byte order
+            pagedtype = self._dtype
             if self.fillorder == 2:
                 logger().debug(
                     f'{self!r} '
@@ -7497,6 +7575,18 @@ class TiffPage:
                 data_array: NDArray[Any]
                 data_array = decompress(data)
                 # del data
+                if samples > 1 and (
+                    data_array.ndim < 3 or data_array.shape[-1] != samples
+                ):
+                    # e.g. planar or missing extra channels in JPEG XL
+                    msg = (
+                        f'decoded segment @ {segmentindex} of shape '
+                        f'{data_array.shape} does not contain '
+                        f'{samples} contiguous samples'
+                    )
+                    raise TiffFileError(msg)
+                # codestream precision may be lower than BitsPerSample
+                data_array = data_array.astype(pagedtype, copy=False)
                 data_array = reshape(
                     data_array, segmentindex, shape, _fillvalue
                 )
@@ -9139,6 +9229,9 @@ class TiffPage:
         """Page contains chroma subsampled image."""
         if self.subsampling is not None:
             return self.subsampling != (1, 1)
+        if self.compression == 7 and self.planarconfig == 2 and self.is_ome:
+            # Bio-Formats 9.0 writes planar YCbCr JPEG without subsampling
+            return False
         return self.photometric == 6  # YCbCr
         # RGB JPEG usually stored as subsampled YCbCr
         # self.compression == 7
@@ -10613,26 +10706,23 @@ class TiffPages(Sequence[TiffPage | TiffFrame]):
                 self._indexed = True
                 break
 
+            # detect circular references using Brent's algorithm
+            if offset == offsets[(1 << (lenoffsets.bit_length() - 1)) - 1]:
+                lenoffsets = len(set(offsets))
+                del offsets[lenoffsets:]
+                self._loaded = {
+                    k: v for k, v in self._loaded.items() if k < lenoffsets
+                }
+                self._indexed = True
+                logger().error(
+                    f'{self!r} invalid circular reference to IFD at {offset=}'
+                )
+                break
+
             offsets.append(offset)
             lenoffsets += 1
             if 0 <= index < lenoffsets:
                 break
-
-            # detect some circular references
-            if lenoffsets == 100:
-                for i, o in enumerate(offsets[:-1]):
-                    if offset == o:
-                        index = i
-                        self._offsets = offsets[: i + 1]
-                        self._loaded = {
-                            k: v for k, v in self._loaded.items() if k <= i
-                        }
-                        self._indexed = True
-                        logger().error(
-                            f'{self!r} invalid circular reference to IFD '
-                            f'{i} at {offset=}'
-                        )
-                        break
 
         if index < 0:
             return -1  # caller only needed offsets discovered, not a seek
@@ -10949,7 +11039,16 @@ class TiffTag:
         valuesize = count * struct.calcsize(valueformat)
         if (
             valuesize > tiff.tagoffsetthreshold
-            or (tiff.is_ndpi and dtype == 2)  # NDPI string never stored inline
+            or (
+                # NDPI strings are not stored inline
+                tiff.is_ndpi
+                and dtype == 2
+                # except empty strings as zero
+                and any(value)
+                # also except some NDPI writers versions store RGB inline
+                # https://github.com/cgohlke/tifffile/issues/333
+                and not (code == 65459 and value == b'RGB\x00\x00\x00\x00\x00')
+            )
             or code in TIFF.TAG_READERS  # TODO: only works with offsets?
         ):
             valueoffset = struct.unpack(tiff.offsetformat, value)[0]
@@ -11340,7 +11439,8 @@ class TiffTag:
         valueoffset_inline = (
             self.offset + 4 + struct.calcsize(tiff.tagformat2[:2])
         )
-        force_outofline = tiff.is_ndpi and dtype == 2  # and count > 1
+        # tiff is CLASSIC_LE for NDPI at this point
+        force_outofline = self.parent.tiff.is_ndpi and dtype == 2
 
         pos = fh.tell()
         try:
@@ -28621,9 +28721,6 @@ def imshow(
     if data.dtype == 'float16':
         data = data.astype(numpy.float32)
 
-    if data.dtype.kind == 'b':
-        isrgb = False
-
     if isrgb and not (
         data.shape[-1] in {3, 4}
         or (data.ndim > 2 and data.shape[-3] in {3, 4})
@@ -28730,6 +28827,9 @@ def imshow(
                 data = data / datamax
     elif data.dtype.kind == 'b':
         datamax = 1
+        if isrgb:
+            # matplotlib cannot resample boolean RGB
+            data = data.astype('B') * 255
     elif data.dtype.kind == 'c':
         data = numpy.absolute(data)
         try:
@@ -28829,7 +28929,7 @@ def imshow(
         y = int(y + 0.5)
         try:
             if dims:
-                return f'{curaxdat[1][y, x]} @ {current} [{y:4}, {x:4}]'
+                return f'{curaxdat[1][y, x]} @ {current} [{y:4}, {x:4}]'  # type: ignore[index]
             return f'{data[y, x]} @ [{y:4}, {x:4}]'
         except IndexError:
             return ''
@@ -28939,7 +29039,7 @@ def askopenfilename(**kwargs: Any) -> str:
         filenames = filedialog.askopenfilename(**kwargs)
     finally:
         root.destroy()
-    return filenames
+    return filenames  # type: ignore[return-value]
 
 
 def main(argv: list[str] | None = None) -> int:
