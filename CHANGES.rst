@@ -4,6 +4,25 @@
 Revisions
 =========
 
+2027.1.1
+
+- Work around Bio-Formats writing planar JPEG without correct subsampling.
+- Raise TiffFileError if decoded image segments have wrong sample count.
+- Require imagecodecs >= 2027.1.1 for JPEG XL (breaking).
+- Support JPEG XL extra samples.
+- Support byte range requests in Zarr stores (#339, #340).
+- Limit output size and memory usage of fallback PackBits decoder (#343).
+- Do not apply JPEG 2000 component transform to non-RGB images.
+- Work around NZAcquire storing RGB string inline in NDPI tag 65459 (#333).
+- Fix infinite loop iterating pages of circular IFD chain (#344).
+- Fix bit order writing bilevel images with contiguous samples (#342).
+- Fix bitspersample argument not passed to JPEG 2000 and JPEG XL encoders.
+- Fix data type of decoded image segments not matching page.
+- Fix TiffWriter.write modifying compressionargs argument.
+- Fix reading empty strings in NDPI tags.
+- Fix TiffTag.overwrite storing short strings inline in NDPI files.
+- Fix imshow of boolean RGB images.
+
 2026.12.12
 
 - Fix reading compressed strips where last strip has extra rows (#338).
